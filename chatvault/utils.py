@@ -16,6 +16,11 @@ def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
 
 
+def utc_now_precise() -> str:
+    """Microsecond UTC timestamp for monotonic session change cursors."""
+    return datetime.now(timezone.utc).isoformat(timespec="microseconds").replace("+00:00", "Z")
+
+
 def iso_from_any(value: Any) -> str | None:
     """Normalize seconds / milliseconds / ISO timestamps to UTC ISO-8601."""
     if value is None or value == "":

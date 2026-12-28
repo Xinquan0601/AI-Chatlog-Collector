@@ -1,6 +1,6 @@
 import {
   api, state, isAdmin, isCurrent, setView, skeletonPage, pageHead, pageRefresh, emptyState, icon,
-  esc, attr, num, compact, agentGlyph, agentOptions, fmtDate, fmtDuration, relTime,
+  esc, attr, num, compact, agentGlyph, agentOptions, hostBadge, hostOptions, fmtDate, fmtDuration, relTime,
   localInput, fromLocal, pagination, navigate, showToast, toQuery
 } from '../core.js';
 import { openExportDialog } from '../export-dialog.js';
@@ -9,6 +9,7 @@ export async function render(params, token, signal) {
   setView(skeletonPage('会话记录'));
   const query = {
     agent: params.get('agent') || '',
+    host: params.get('host') || '',
     q: params.get('q') || '',
     from: params.get('from') || '',
     to: params.get('to') || '',
@@ -19,6 +20,7 @@ export async function render(params, token, signal) {
   try {
     data = await api.get('/api/sessions' + toQuery({
       agent: query.agent,
+      host: query.host,
       q: query.q,
       from: query.from,
       to: query.to,
@@ -36,12 +38,12 @@ export async function render(params, token, signal) {
 
 function draw(data, query, signal) {
   const rows = data.items || [];
-  const hasFilter = !!(query.agent || query.q || query.from || query.to);
+  const hasFilter = !!(query.agent || query.host || query.q || query.from || query.to);
   const bodyRows = rows.length ? rows.map(function (session) {
     const agent = { key: session.agent_key, name: session.agent_name, color: session.agent_color };
     return '<tr><td><a class="session-title-cell" href="#/sessions/' + session.id + '">' + agentGlyph(agent) +
       '<span class="session-title-text"><strong>' + esc(session.title) + '</strong><span>' + esc(session.project || '未标注项目') + ' · ' + esc(session.model || '未知模型') + '</span></span></a></td>' +
-      '<td><span class="badge" style="border-color:color-mix(in srgb, ' + attr(session.agent_color) + ' 25%, transparent);color:' + attr(session.agent_color) + '">' + esc(session.agent_name) + '</span></td>' +
+      '<td><span class="badge" style="border-color:color-mix(in srgb, ' + attr(session.agent_color) + ' 25%, transparent);color:' + attr(session.agent_color) + '">' + esc(session.agent_name) + '</span><div class="cell-sub" style="margin-top:5px">' + hostBadge(session.host_key) + '</div></td>' +
       '<td><div class="cell-main">' + fmtDate(session.started_at) + '</div><div class="cell-sub">' + fmtDuration(session.started_at, session.ended_at) + '</div></td>' +
       '<td class="col-wide"><div class="mini-counts"><span><i style="background:var(--blue)"></i>' + num(session.user_message_count || 0) + '</span><span><i style="background:var(--accent)"></i>' + num(session.assistant_message_count || 0) + '</span><span><i style="background:var(--amber)"></i>' + num(session.tool_call_count || 0) + '</span></div></td>' +
       '<td class="num">' + num(session.event_count || 0) + '</td>' +
@@ -53,6 +55,7 @@ function draw(data, query, signal) {
   const filterBar = '<form id="session-filter-form" class="filter-bar">' +
     '<div class="filter-field grow"><span class="filter-label">SEARCH</span><div class="input-wrap"><span class="input-icon">' + icon('search') + '</span><input class="input" id="session-search" name="q" value="' + attr(query.q) + '" placeholder="筛选标题、项目或正文…"></div></div>' +
     '<div class="filter-field"><span class="filter-label">AGENT</span><select class="select" id="session-agent">' + agentOptions(query.agent) + '</select></div>' +
+    '<div class="filter-field"><span class="filter-label">HOST</span><select class="select" id="session-host">' + hostOptions(query.host) + '</select></div>' +
     '<div class="filter-field"><span class="filter-label">FROM</span><input class="input" id="session-from" type="datetime-local" value="' + attr(localInput(query.from)) + '"></div>' +
     '<div class="filter-field"><span class="filter-label">TO</span><input class="input" id="session-to" type="datetime-local" value="' + attr(localInput(query.to)) + '"></div>' +
     '<div class="filter-field"><span class="filter-label">SORT</span><select class="select" id="session-sort">' +
@@ -100,6 +103,7 @@ function draw(data, query, signal) {
 function applyFilters(root, current) {
   const q = root.querySelector('#session-search').value.trim();
   const agent = root.querySelector('#session-agent').value;
+  const host = root.querySelector('#session-host').value;
   const from = fromLocal(root.querySelector('#session-from').value);
   const to = fromLocal(root.querySelector('#session-to').value);
   const sort = root.querySelector('#session-sort').value;
@@ -107,7 +111,7 @@ function applyFilters(root, current) {
     showToast('开始时间不能晚于结束时间', 'error');
     return;
   }
-  navigate('sessions', { agent: agent, q: q, from: from, to: to, sort: sort }, true);
+  navigate('sessions', { agent: agent, host: host === 'all' ? '' : host, q: q, from: from, to: to, sort: sort }, true);
 }
 
 function applyRange(range, current) {
@@ -115,7 +119,7 @@ function applyRange(range, current) {
   if (range === '24h') from = new Date(Date.now() - 24 * 3600 * 1000).toISOString();
   if (range === '7d') from = new Date(Date.now() - 7 * 24 * 3600 * 1000).toISOString();
   if (range === '30d') from = new Date(Date.now() - 30 * 24 * 3600 * 1000).toISOString();
-  navigate('sessions', { agent: current.agent, q: current.q, from: from, sort: current.sort }, true);
+  navigate('sessions', { agent: current.agent, host: current.host, q: current.q, from: from, sort: current.sort }, true);
 }
 
 function rangeLabel(from) {

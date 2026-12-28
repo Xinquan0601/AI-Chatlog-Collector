@@ -9,6 +9,7 @@ import { request } from './api.js';
 
 import { render as renderOverview } from './pages/overview.js';
 import { render as renderAgents } from './pages/agents.js';
+import { render as renderHosts } from './pages/hosts.js';
 import { render as renderSessions } from './pages/sessions.js';
 import { render as renderSession } from './pages/session.js';
 import { render as renderAnalytics } from './pages/analytics.js';
@@ -23,6 +24,7 @@ import { render as renderAbout } from './pages/about.js';
 const PAGES = {
   overview: { title: '总览', section: '工作台', nav: 'overview', admin: false, render: renderOverview },
   agents: { title: 'Agent 接入', section: '采集', nav: 'agents', admin: false, render: renderAgents },
+  hosts: { title: '远程主机', section: '采集', nav: 'hosts', admin: true, render: renderHosts },
   sessions: { title: '会话记录', section: '工作台', nav: 'sessions', admin: false, render: renderSessions },
   session: { title: '会话详情', section: '工作台', nav: 'sessions', admin: false, render: renderSession },
   analytics: { title: '统计分析', section: '工作台', nav: 'analytics', admin: false, render: renderAnalytics },
@@ -90,6 +92,7 @@ async function route() {
 
 function clearPageTimers() {
   if (state.taskTimer) { clearInterval(state.taskTimer); state.taskTimer = null; }
+  if (state.hostTimer) { clearInterval(state.hostTimer); state.hostTimer = null; }
 }
 
 function updateNavigation(routeInfo) {
@@ -140,6 +143,7 @@ async function enterApp(boot) {
   state.permissions = boot.permissions || { admin: false };
   state.settings = boot.settings || {};
   state.agents = boot.agents || [];
+  state.hosts = boot.hosts || [];
   state.eventTypes = boot.event_types || {};
   bootstrapped = true;
   document.getElementById('login-view').hidden = true;
@@ -274,6 +278,7 @@ async function logout() {
   state.user = null;
   state.permissions = { admin: false };
   state.agents = [];
+  state.hosts = [];
   showLogin('');
   showToast('已安全退出登录', 'info', '已退出');
 }

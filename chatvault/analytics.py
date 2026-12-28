@@ -102,10 +102,14 @@ def _session_where(
     end: str | None = None,
     q: str | None = None,
     project: str | None = None,
+    host: str | None = None,
 ) -> tuple[str, list[Any]]:
     where = ["1=1"]
     params: list[Any] = []
     _agent_condition(where, params, agent)
+    if host and host != "all":
+        where.append("s.host_key = ?")
+        params.append(host)
     column = "COALESCE(s.started_at, s.ended_at, s.created_at)"
     if start:
         where.append(f"{column} >= ?")
@@ -130,6 +134,7 @@ def list_sessions(
     conn: sqlite3.Connection,
     *,
     agent: str | None = None,
+    host: str | None = None,
     start: str | None = None,
     end: str | None = None,
     q: str | None = None,
@@ -140,7 +145,7 @@ def list_sessions(
 ) -> dict[str, Any]:
     page_size = clamp(page_size, 1, MAX_PAGE_SIZE)
     page = max(1, page)
-    where, params = _session_where(agent, start, end, q, project)
+    where, params = _session_where(agent, start, end, q, project, host)
     total = conn.execute(f"SELECT COUNT(*) FROM sessions s WHERE {where}", params).fetchone()[0]
     order_by = {
         "started_desc": "COALESCE(s.started_at, s.created_at) DESC",
@@ -350,7 +355,7 @@ def overview(conn: sqlite3.Connection, days: int = 14) -> dict[str, Any]:
            FROM jobs ORDER BY id DESC LIMIT 6"""
     ).fetchall()]
     recent_sessions = [dict(row) for row in conn.execute(
-        """SELECT s.id, s.agent_key, s.external_id, s.title, s.project, s.model, s.started_at, s.ended_at,
+        """SELECT s.id, s.agent_key, s.host_key, s.external_id, s.title, s.project, s.model, s.started_at, s.ended_at,
                   s.event_count, s.message_count, s.tool_call_count, s.tokens_input, s.tokens_output,
                   a.name AS agent_name, a.color AS agent_color
            FROM sessions s JOIN agents a ON a.key=s.agent_key

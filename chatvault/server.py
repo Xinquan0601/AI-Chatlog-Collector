@@ -71,11 +71,15 @@ from .db import (
     agent_row_to_dict,
     connection,
     get_agent,
+    get_remote_host,
+    get_remote_host_row,
     get_settings,
     init_db,
     list_agents,
+    list_remote_hosts,
     log_audit,
     log_system,
+    public_remote_host,
     set_setting,
     table_counts,
     update_settings,
@@ -93,7 +97,16 @@ from .importing import (
 )
 from .jobs import get_job_manager, init_job_manager
 from .paths import normalize_roots, profile_dir, username
-from .utils import json_dumps, json_loads, utc_now
+from .ssh_sync import (
+    DEFAULT_REMOTE_DB_PATH,
+    SshSyncError,
+    decrypt_secret,
+    encrypt_secret,
+    list_sync_runs,
+    probe_remote_host,
+    reset_host_cursor,
+)
+from .utils import json_dumps, json_loads, shorten, utc_now
 
 
 MIME_TYPES = {
@@ -164,12 +177,235 @@ class APIError(Exception):
         self.message = message
 
 
+HOST_KEY_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$")
+HOSTNAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,252}$")
+USERNAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._@-]{0,127}$")
+AUTH_TYPES = {"key_file", "key_content", "password", "agent"}
+
+
+def _host_text_field(
+    body: dict[str, Any],
+    name: str,
+    existing: dict[str, Any] | None,
+    *,
+    label: str,
+    required: bool = True,
+    default: str = "",
+    max_len: int = 255,
+) -> str:
+    if name in body:
+        value = body.get(name)
+        if value is None:
+            value = ""
+        if not isinstance(value, str):
+            raise APIError(400, "bad_request", f"{label} 必须是字符串")
+        text = value.strip()
+    elif existing is not None and existing.get(name) is not None:
+        text = str(existing.get(name) or "").strip()
+    else:
+        text = default
+    if required and not text:
+        raise APIError(400, "bad_request", f"请填写{label}")
+    if len(text) > max_len:
+        raise APIError(400, "bad_request", f"{label} 过长")
+    if any(ord(char) < 32 or ord(char) == 127 for char in text):
+        raise APIError(400, "bad_request", f"{label} 不能包含控制字符")
+    return text
+
+
+def _host_int_field(
+    body: dict[str, Any],
+    name: str,
+    existing: dict[str, Any] | None,
+    *,
+    label: str,
+    default: int,
+    minimum: int,
+    maximum: int,
+) -> int:
+    if name in body:
+        raw = body.get(name)
+        if isinstance(raw, bool) or not isinstance(raw, (int, float, str)):
+            raise APIError(400, "bad_request", f"{label} 必须是整数")
+        try:
+            value = int(raw)
+        except (TypeError, ValueError):
+            raise APIError(400, "bad_request", f"{label} 必须是整数")
+        if isinstance(raw, float) and not raw.is_integer():
+            raise APIError(400, "bad_request", f"{label} 必须是整数")
+        if isinstance(raw, str) and str(value) != raw.strip():
+            raise APIError(400, "bad_request", f"{label} 必须是整数")
+    elif existing is not None and existing.get(name) is not None:
+        value = int(existing.get(name))
+    else:
+        value = default
+    if not minimum <= value <= maximum:
+        raise APIError(400, "bad_request", f"{label} 必须在 {minimum}–{maximum} 之间")
+    return value
+
+
+def _host_bool_field(
+    body: dict[str, Any],
+    name: str,
+    existing: dict[str, Any] | None,
+    *,
+    label: str,
+    default: bool,
+) -> bool:
+    if name in body:
+        value = body.get(name)
+        if not isinstance(value, bool):
+            raise APIError(400, "bad_request", f"{label} 必须是布尔值")
+        return value
+    if existing is not None and existing.get(name) is not None:
+        return bool(existing.get(name))
+    return default
+
+
+def _host_secret_payload(
+    body: dict[str, Any],
+    auth_type: str,
+    existing_secret: dict[str, Any],
+) -> dict[str, Any]:
+    password = body.get("password")
+    passphrase = body.get("passphrase")
+    private_key = body.get("private_key")
+    if private_key is None and "key_content" in body:
+        private_key = body.get("key_content")
+    for field, value in (("password", password), ("passphrase", passphrase), ("private_key", private_key)):
+        if value is not None and not isinstance(value, str):
+            raise APIError(400, "bad_request", f"{field} 必须是字符串")
+    password = password or ""
+    passphrase = passphrase or ""
+    private_key = private_key or ""
+
+    secret: dict[str, Any] = {}
+    if auth_type == "password":
+        if password:
+            secret["password"] = password
+        elif existing_secret.get("password"):
+            secret["password"] = existing_secret["password"]
+        else:
+            raise APIError(400, "bad_request", "密码认证需要填写 SSH 密码")
+    elif auth_type == "key_content":
+        if private_key:
+            secret["private_key"] = private_key
+        elif existing_secret.get("private_key") or existing_secret.get("key_content"):
+            secret["private_key"] = existing_secret.get("private_key") or existing_secret.get("key_content")
+        else:
+            raise APIError(400, "bad_request", "粘贴私钥认证需要填写私钥内容")
+        if passphrase:
+            secret["passphrase"] = passphrase
+        elif existing_secret.get("passphrase"):
+            secret["passphrase"] = existing_secret["passphrase"]
+    elif auth_type == "key_file":
+        if passphrase:
+            secret["passphrase"] = passphrase
+        elif existing_secret.get("passphrase"):
+            secret["passphrase"] = existing_secret["passphrase"]
+    return secret
+
+
+def _parse_host_payload(
+    body: dict[str, Any],
+    existing: dict[str, Any] | None = None,
+    *,
+    require_host_key: bool = True,
+    db_path: str | Path | None = None,
+) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    body = dict(body)
+    if not require_host_key and "host_key" in body:
+        raw_key = body.get("host_key")
+        if raw_key is None or (isinstance(raw_key, str) and not raw_key.strip()):
+            body.pop("host_key", None)
+    if require_host_key or "host_key" in body:
+        if "host_key" in body:
+            host_key = _host_text_field(body, "host_key", existing, label="主机标识", max_len=64)
+        elif existing is not None and existing.get("host_key"):
+            host_key = str(existing["host_key"])
+        else:
+            raise APIError(400, "bad_request", "请填写主机标识 host_key")
+        if not HOST_KEY_RE.fullmatch(host_key):
+            raise APIError(400, "bad_request", "host_key 只能包含字母、数字、下划线和连字符，长度 1–64，且必须以字母或数字开头")
+        if existing is not None and existing.get("host_key") and host_key != existing["host_key"]:
+            raise APIError(400, "bad_request", "host_key 创建后不可修改")
+        result["host_key"] = host_key
+
+    name = _host_text_field(body, "name", existing, label="主机名称", max_len=100)
+    hostname = _host_text_field(body, "hostname", existing, label="主机地址", max_len=255)
+    if not HOSTNAME_RE.fullmatch(hostname):
+        raise APIError(400, "bad_request", "主机地址格式无效（仅支持主机名、IPv4 或 IPv6，不能包含空格或特殊字符）")
+    username = _host_text_field(body, "username", existing, label="SSH 用户名", max_len=128)
+    if not USERNAME_RE.fullmatch(username):
+        raise APIError(400, "bad_request", "SSH 用户名格式无效")
+    port = _host_int_field(body, "port", existing, label="SSH 端口", default=22, minimum=1, maximum=65535)
+
+    raw_auth = body.get("auth_type", existing.get("auth_type") if existing else "key_file")
+    if not isinstance(raw_auth, str) or raw_auth.strip() not in AUTH_TYPES:
+        raise APIError(400, "bad_request", "认证方式必须是 key_file、key_content、password 或 agent")
+    auth_type = raw_auth.strip()
+
+    key_path = _host_text_field(
+        body, "key_path", existing, label="私钥路径",
+        required=(auth_type == "key_file"), default="", max_len=1024,
+    )
+    remote_db_path = _host_text_field(
+        body, "remote_db_path", existing, label="远程数据库路径",
+        required=True, default=DEFAULT_REMOTE_DB_PATH, max_len=1024,
+    )
+    if "host_fingerprint" in body:
+        raw_fp = body.get("host_fingerprint")
+        if raw_fp is not None and not isinstance(raw_fp, str):
+            raise APIError(400, "bad_request", "host_fingerprint 必须是字符串")
+        host_fingerprint = (raw_fp or "").strip()[:256] or None
+    else:
+        host_fingerprint = (existing or {}).get("host_fingerprint") or None
+
+    enabled = _host_bool_field(body, "enabled", existing, label="启用状态", default=True)
+    auto_sync = _host_bool_field(body, "auto_sync", existing, label="自动同步", default=True)
+    interval_minutes = _host_int_field(
+        body, "interval_minutes", existing, label="同步间隔", default=30, minimum=1, maximum=1440,
+    )
+
+    existing_secret: dict[str, Any] = {}
+    if existing is not None and existing.get("secret_enc"):
+        try:
+            existing_secret = decrypt_secret(existing["secret_enc"], db_path=db_path)
+        except Exception as exc:
+            raise APIError(400, "bad_request", f"已保存凭据无法读取：{exc}")
+    secret = _host_secret_payload(body, auth_type, existing_secret)
+
+    result.update({
+        "name": name,
+        "hostname": hostname,
+        "port": port,
+        "username": username,
+        "auth_type": auth_type,
+        "key_path": key_path or None,
+        "host_fingerprint": host_fingerprint,
+        "remote_db_path": remote_db_path,
+        "enabled": enabled,
+        "auto_sync": auto_sync,
+        "interval_minutes": interval_minutes,
+        "secret": secret,
+    })
+    return result
+
+
 class AgentTrailServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
 
-    def __init__(self, server_address: tuple[str, int], handler: type[BaseHTTPRequestHandler], db_path: str | Path | None = None):
+    def __init__(
+        self,
+        server_address: tuple[str, int],
+        handler: type[BaseHTTPRequestHandler],
+        db_path: str | Path | None = None,
+        transport_factory: Any = None,
+    ):
         self.db_path = db_path
+        self.transport_factory = transport_factory
         super().__init__(server_address, handler)
 
 
@@ -463,6 +699,7 @@ class RequestHandler(BaseHTTPRequestHandler):
         if path == "/api/meta" and method == "GET":
             self._send_json({
                 "agents": list_agents_with_stats(conn),
+                "hosts": self._host_summaries(conn),
                 "event_types": EVENT_TYPES,
                 "version": VERSION,
                 "user": {"name": username(), "home": profile_dir(), "template": "~"},
@@ -494,6 +731,60 @@ class RequestHandler(BaseHTTPRequestHandler):
             return
         if path == "/api/agents/sync-all" and method == "POST":
             self._sync_all(conn)
+            return
+
+        if path == "/api/hosts" and method == "GET":
+            self._require_role("admin")
+            self._send_json({
+                "items": list_remote_hosts(conn),
+                "default_db_path": DEFAULT_REMOTE_DB_PATH,
+            })
+            return
+        if path == "/api/hosts" and method == "POST":
+            self._require_role("admin")
+            self._create_host(conn)
+            return
+        if path == "/api/hosts/test" and method == "POST":
+            self._require_role("admin")
+            self._test_host_payload(conn)
+            return
+        if path == "/api/hosts/runs" and method == "GET":
+            self._require_role("admin")
+            self._send_json({
+                "items": list_sync_runs(
+                    conn,
+                    self._query("host"),
+                    self._query_int("limit", 20, 1, 100),
+                ),
+            })
+            return
+        if path == "/api/hosts/sync-all" and method == "POST":
+            self._require_role("admin")
+            self._sync_all_hosts(conn)
+            return
+        match = re.fullmatch(r"/api/hosts/([a-zA-Z0-9_-]+)", path)
+        if match and method == "PATCH":
+            self._require_role("admin")
+            self._update_host(conn, match.group(1))
+            return
+        if match and method == "DELETE":
+            self._require_role("admin")
+            self._delete_host(conn, match.group(1))
+            return
+        match = re.fullmatch(r"/api/hosts/([a-zA-Z0-9_-]+)/test", path)
+        if match and method == "POST":
+            self._require_role("admin")
+            self._test_saved_host(conn, match.group(1))
+            return
+        match = re.fullmatch(r"/api/hosts/([a-zA-Z0-9_-]+)/sync", path)
+        if match and method == "POST":
+            self._require_role("admin")
+            self._sync_host(conn, match.group(1))
+            return
+        match = re.fullmatch(r"/api/hosts/([a-zA-Z0-9_-]+)/reset", path)
+        if match and method == "POST":
+            self._require_role("admin")
+            self._reset_host(conn, match.group(1))
             return
 
         if path == "/api/sessions" and method == "GET":
@@ -714,6 +1005,7 @@ class RequestHandler(BaseHTTPRequestHandler):
             "app": {"name": APP_NAME, "name_en": APP_NAME_EN, "version": VERSION},
             "settings": public_settings,
             "agents": agents,
+            "hosts": self._host_summaries(conn),
             "event_types": EVENT_TYPES,
             "server_time": utc_now(),
         })
@@ -809,6 +1101,208 @@ class RequestHandler(BaseHTTPRequestHandler):
         self._audit(conn, "agent.reset_cursor", f"agent:{key}", {"sources": count})
         self._send_json({"reset": count})
 
+    # ------------------------------------------------------------------ remote hosts (Mode B)
+    def _host_summaries(self, conn: sqlite3.Connection) -> list[dict[str, Any]]:
+        rows = conn.execute(
+            "SELECT host_key, name, enabled, status FROM remote_hosts ORDER BY id"
+        ).fetchall()
+        return [
+            {
+                "host_key": row["host_key"],
+                "name": row["name"],
+                "enabled": bool(row["enabled"]),
+                "status": row["status"],
+            }
+            for row in rows
+        ]
+
+    def _create_host(self, conn: sqlite3.Connection) -> None:
+        body = self._json_body()
+        parsed = _parse_host_payload(body, existing=None, require_host_key=True, db_path=self.db_path)
+        secret = parsed.pop("secret")
+        host_key = parsed["host_key"]
+        if conn.execute("SELECT 1 FROM remote_hosts WHERE host_key = ?", (host_key,)).fetchone():
+            raise APIError(409, "conflict", "host_key 已存在")
+        try:
+            secret_enc = encrypt_secret(secret, db_path=self.db_path) if secret else None
+        except SshSyncError as exc:
+            raise APIError(400, "secret_error", str(exc))
+        now = utc_now()
+        try:
+            conn.execute(
+                """INSERT INTO remote_hosts(host_key, name, hostname, port, username, auth_type,
+                   key_path, secret_enc, host_fingerprint, remote_db_path, enabled, auto_sync,
+                   interval_minutes, status, status_message, created_at, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'idle', '等待测试连接', ?, ?)""",
+                (
+                    host_key, parsed["name"], parsed["hostname"], parsed["port"], parsed["username"],
+                    parsed["auth_type"], parsed["key_path"], secret_enc, parsed["host_fingerprint"],
+                    parsed["remote_db_path"], 1 if parsed["enabled"] else 0,
+                    1 if parsed["auto_sync"] else 0, parsed["interval_minutes"], now, now,
+                ),
+            )
+        except sqlite3.IntegrityError:
+            raise APIError(409, "conflict", "host_key 已存在")
+        conn.commit()
+        self._audit(conn, "host.create", f"host:{host_key}", {
+            "name": parsed["name"], "hostname": parsed["hostname"],
+            "port": parsed["port"], "username": parsed["username"],
+            "auth_type": parsed["auth_type"],
+        })
+        self._send_json({"item": get_remote_host(conn, host_key)}, 201)
+
+    def _update_host(self, conn: sqlite3.Connection, host_key: str) -> None:
+        existing = get_remote_host_row(conn, host_key)
+        if not existing:
+            raise APIError(404, "not_found", "远程主机不存在")
+        body = self._json_body()
+        parsed = _parse_host_payload(
+            body, existing=existing, require_host_key=False, db_path=self.db_path,
+        )
+        secret = parsed.pop("secret")
+        try:
+            secret_enc = encrypt_secret(secret, db_path=self.db_path) if secret else None
+        except SshSyncError as exc:
+            raise APIError(400, "secret_error", str(exc))
+        now = utc_now()
+        status = existing["status"]
+        status_message = existing["status_message"]
+        if not parsed["enabled"]:
+            status = "disabled"
+            status_message = "已停用"
+        elif existing["status"] == "disabled":
+            status = "idle"
+            status_message = "等待同步"
+        conn.execute(
+            """UPDATE remote_hosts SET name = ?, hostname = ?, port = ?, username = ?,
+               auth_type = ?, key_path = ?, secret_enc = ?, host_fingerprint = ?,
+               remote_db_path = ?, enabled = ?, auto_sync = ?, interval_minutes = ?,
+               status = ?, status_message = ?, updated_at = ? WHERE host_key = ?""",
+            (
+                parsed["name"], parsed["hostname"], parsed["port"], parsed["username"],
+                parsed["auth_type"], parsed["key_path"], secret_enc, parsed["host_fingerprint"],
+                parsed["remote_db_path"], 1 if parsed["enabled"] else 0,
+                1 if parsed["auto_sync"] else 0, parsed["interval_minutes"],
+                status, status_message, now, host_key,
+            ),
+        )
+        conn.commit()
+        self._audit(conn, "host.update", f"host:{host_key}", {
+            "name": parsed["name"], "hostname": parsed["hostname"],
+            "port": parsed["port"], "username": parsed["username"],
+            "auth_type": parsed["auth_type"], "enabled": parsed["enabled"],
+            "auto_sync": parsed["auto_sync"], "interval_minutes": parsed["interval_minutes"],
+        })
+        self._send_json({"item": get_remote_host(conn, host_key)})
+
+    def _delete_host(self, conn: sqlite3.Connection, host_key: str) -> None:
+        existing = get_remote_host_row(conn, host_key)
+        if not existing:
+            raise APIError(404, "not_found", "远程主机不存在")
+        conn.execute("DELETE FROM remote_hosts WHERE host_key = ?", (host_key,))
+        conn.commit()
+        self._audit(conn, "host.delete", f"host:{host_key}", {"name": existing.get("name")})
+        self._send_json({"deleted": True})
+
+    def _test_host_payload(self, conn: sqlite3.Connection) -> None:
+        body = self._json_body()
+        host_key = str(body.get("host_key") or "").strip()
+        saved = get_remote_host_row(conn, host_key) if host_key else None
+        if host_key and not saved and "hostname" not in body:
+            raise APIError(404, "not_found", "远程主机不存在")
+        body = dict(body)
+        if saved is None and not str(body.get("name") or "").strip():
+            body["name"] = str(body.get("hostname") or "test").strip() or "test"
+        parsed = _parse_host_payload(
+            body, existing=saved, require_host_key=False, db_path=self.db_path,
+        )
+        secret = parsed.pop("secret")
+        target_key = parsed.get("host_key") or host_key or "test"
+        host_for_probe = dict(parsed)
+        host_for_probe["host_key"] = target_key
+        host_for_probe["secret"] = secret
+        try:
+            result = probe_remote_host(
+                host_for_probe,
+                db_path=self.db_path,
+                transport_factory=getattr(self.server, "transport_factory", None),
+                trust_fingerprint=True,
+                search_defaults=True,
+            )
+        except SshSyncError as exc:
+            self._audit(conn, "host.test", f"host:{target_key}", {"success": False, "error": str(exc)[:500]})
+            raise APIError(400, "test_failed", str(exc))
+        self._audit(conn, "host.test", f"host:{target_key}", {
+            "success": True, "hostname": parsed.get("hostname"),
+            "fingerprint": result.get("fingerprint"),
+        })
+        self._send_json({"result": result})
+
+    def _test_saved_host(self, conn: sqlite3.Connection, host_key: str) -> None:
+        host = get_remote_host_row(conn, host_key)
+        if not host:
+            raise APIError(404, "not_found", "远程主机不存在")
+        now = utc_now()
+        try:
+            result = probe_remote_host(
+                host,
+                db_path=self.db_path,
+                transport_factory=getattr(self.server, "transport_factory", None),
+                trust_fingerprint=True,
+                search_defaults=True,
+            )
+        except SshSyncError as exc:
+            message = str(exc)
+            conn.execute(
+                """UPDATE remote_hosts SET last_test_at = ?, status = 'error', status_message = ?,
+                   last_error = ?, last_error_at = ?, updated_at = ? WHERE host_key = ?""",
+                (now, shorten(message, 500), message[:3000], now, now, host_key),
+            )
+            conn.commit()
+            self._audit(conn, "host.test", f"host:{host_key}", {"success": False, "error": message[:500]})
+            raise APIError(400, "test_failed", message)
+        fingerprint = str(result.get("fingerprint") or "").strip() or host.get("host_fingerprint")
+        conn.execute(
+            """UPDATE remote_hosts SET host_fingerprint = ?, last_test_at = ?, status = 'ok',
+               status_message = '连接测试成功', last_error = NULL, updated_at = ? WHERE host_key = ?""",
+            (fingerprint, now, now, host_key),
+        )
+        conn.commit()
+        self._audit(conn, "host.test", f"host:{host_key}", {
+            "success": True, "fingerprint": fingerprint,
+            "sessions_count": result.get("sessions_count"),
+            "events_count": result.get("events_count"),
+        })
+        self._send_json({"item": get_remote_host(conn, host_key), "result": result})
+
+    def _sync_host(self, conn: sqlite3.Connection, host_key: str) -> None:
+        host = get_remote_host_row(conn, host_key)
+        if not host:
+            raise APIError(404, "not_found", "远程主机不存在")
+        run_id, notice = get_job_manager().enqueue_host(host_key, "manual", self.user["username"])
+        if run_id is None:
+            raise APIError(400, "bad_request", notice or "无法创建同步任务")
+        self._audit(conn, "host.sync", f"host:{host_key}", {"run_id": run_id, "notice": notice})
+        self._send_json({"run_id": run_id, "notice": notice}, 202)
+
+    def _sync_all_hosts(self, conn: sqlite3.Connection) -> None:
+        results = []
+        for host in list_remote_hosts(conn):
+            if not host["enabled"]:
+                continue
+            run_id, notice = get_job_manager().enqueue_host(
+                host["host_key"], "manual", self.user["username"],
+            )
+            results.append({"host_key": host["host_key"], "run_id": run_id, "notice": notice})
+        self._audit(conn, "host.sync_all", "hosts", {"count": len(results)})
+        self._send_json({"items": results}, 202)
+
+    def _reset_host(self, conn: sqlite3.Connection, host_key: str) -> None:
+        if not reset_host_cursor(conn, host_key):
+            raise APIError(404, "not_found", "远程主机不存在")
+        self._audit(conn, "host.reset_cursor", f"host:{host_key}")
+        self._send_json({"reset": True})
+
     # ------------------------------------------------------------------ sessions / events / search
     def _sessions(self, conn: sqlite3.Connection) -> None:
         start = self._query("from")
@@ -819,6 +1313,7 @@ class RequestHandler(BaseHTTPRequestHandler):
         data = list_sessions(
             conn,
             agent=self._query("agent"),
+            host=self._query("host"),
             start=start,
             end=end,
             q=self._query("q"),
@@ -1180,6 +1675,7 @@ def create_server(
     *,
     db_path: str | Path | None = None,
     disable_scheduler: bool | None = None,
+    transport_factory: Any = None,
 ) -> tuple[AgentTrailServer, dict[str, Any]]:
     init_db(db_path)
     get_import_manager().configure(db_path)
@@ -1192,8 +1688,14 @@ def create_server(
         log_system(conn, "info", "server", "迹录 AgentTrail 服务启动", {"version": VERSION})
     if disable_scheduler is None:
         disable_scheduler = os.environ.get("AGENTTRAIL_DISABLE_SCHEDULER") == "1"
-    init_job_manager(disable_scheduler=disable_scheduler)
-    server = AgentTrailServer((host, port), RequestHandler, db_path=db_path)
+    init_job_manager(
+        disable_scheduler=disable_scheduler,
+        db_path=str(db_path) if db_path else None,
+        transport_factory=transport_factory,
+    )
+    server = AgentTrailServer(
+        (host, port), RequestHandler, db_path=db_path, transport_factory=transport_factory,
+    )
     info = {
         "host": host, "port": server.server_address[1],
         "initial_admin_created": created,

@@ -46,6 +46,7 @@ CREATE TABLE IF NOT EXISTS agents (
 CREATE TABLE IF NOT EXISTS sessions (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     agent_key TEXT NOT NULL REFERENCES agents(key) ON DELETE CASCADE,
+    host_key TEXT NOT NULL DEFAULT 'local',
     external_id TEXT NOT NULL,
     title TEXT NOT NULL DEFAULT '',
     project TEXT,
@@ -235,6 +236,64 @@ CREATE TABLE IF NOT EXISTS import_runs (
     updated_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_import_runs_status ON import_runs(status, id DESC);
+
+-- Mode B hub-and-spoke SSH sync.  Credentials live encrypted in secret_enc;
+-- public API helpers never expose it, only boolean "has_*" flags.
+CREATE TABLE IF NOT EXISTS remote_hosts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    host_key TEXT NOT NULL UNIQUE,
+    name TEXT NOT NULL,
+    hostname TEXT NOT NULL,
+    port INTEGER NOT NULL DEFAULT 22,
+    username TEXT NOT NULL,
+    auth_type TEXT NOT NULL DEFAULT 'key_file' CHECK(auth_type IN ('key_file','key_content','password','agent')),
+    key_path TEXT,
+    secret_enc TEXT,
+    host_fingerprint TEXT,
+    remote_db_path TEXT NOT NULL DEFAULT '~/AI-Chatlog-Collector/data/agenttrail.db',
+    enabled INTEGER NOT NULL DEFAULT 1,
+    auto_sync INTEGER NOT NULL DEFAULT 1,
+    interval_minutes INTEGER NOT NULL DEFAULT 30,
+    cursor_json TEXT,
+    status TEXT NOT NULL DEFAULT 'idle',
+    status_message TEXT,
+    last_test_at TEXT,
+    last_synced_at TEXT,
+    last_success_at TEXT,
+    last_error_at TEXT,
+    last_error TEXT,
+    sessions_synced INTEGER NOT NULL DEFAULT 0,
+    events_synced INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_remote_hosts_enabled ON remote_hosts(enabled, auto_sync);
+
+CREATE TABLE IF NOT EXISTS remote_sync_runs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    host_key TEXT NOT NULL REFERENCES remote_hosts(host_key) ON DELETE CASCADE,
+    trigger TEXT NOT NULL DEFAULT 'manual',
+    status TEXT NOT NULL DEFAULT 'queued',
+    progress INTEGER NOT NULL DEFAULT 0,
+    message TEXT,
+    sessions_seen INTEGER NOT NULL DEFAULT 0,
+    sessions_synced INTEGER NOT NULL DEFAULT 0,
+    events_seen INTEGER NOT NULL DEFAULT 0,
+    events_inserted INTEGER NOT NULL DEFAULT 0,
+    events_updated INTEGER NOT NULL DEFAULT 0,
+    duplicates INTEGER NOT NULL DEFAULT 0,
+    skipped_agents INTEGER NOT NULL DEFAULT 0,
+    error TEXT,
+    stats_json TEXT,
+    created_by TEXT,
+    started_at TEXT,
+    finished_at TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_remote_sync_runs_host ON remote_sync_runs(host_key, id DESC);
+CREATE INDEX IF NOT EXISTS idx_remote_sync_runs_status ON remote_sync_runs(status, id DESC);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_remote_sync_runs_active ON remote_sync_runs(host_key) WHERE status IN ('queued','running');
 """
 
 
@@ -363,9 +422,19 @@ def _refresh_planner_stats(conn: sqlite3.Connection) -> None:
     set_setting(conn, STATS_VERSION_KEY, STATS_VERSION)
 
 
+def _migrate_sessions_host_key(conn: sqlite3.Connection) -> None:
+    columns = {row["name"] for row in conn.execute("PRAGMA table_info(sessions)")}
+    if "host_key" not in columns:
+        conn.execute("ALTER TABLE sessions ADD COLUMN host_key TEXT NOT NULL DEFAULT 'local'")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_sessions_host ON sessions(host_key, started_at DESC)"
+    )
+
+
 def init_db(db_path: str | Path | None = None) -> None:
     with connection(db_path) as conn:
         conn.executescript(SCHEMA)
+        _migrate_sessions_host_key(conn)
         now = utc_now()
         for definition in AGENT_DEFINITIONS:
             existing = conn.execute("SELECT key FROM agents WHERE key = ?", (definition["key"],)).fetchone()
@@ -502,6 +571,57 @@ def list_agents(conn: sqlite3.Connection) -> list[dict[str, Any]]:
 
 def table_counts(conn: sqlite3.Connection) -> dict[str, int]:
     result = {}
-    for table in ("sessions", "events", "sources", "jobs", "users", "backups"):
+    for table in ("sessions", "events", "sources", "jobs", "users", "backups", "remote_hosts"):
         result[table] = conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
     return result
+
+
+def _connection_db_path(conn: sqlite3.Connection) -> str | None:
+    try:
+        for row in conn.execute("PRAGMA database_list"):
+            if row["name"] == "main":
+                return row["file"] or None
+    except sqlite3.Error:
+        pass
+    return None
+
+
+def get_remote_host_row(conn: sqlite3.Connection, host_key: str) -> dict[str, Any] | None:
+    """Internal raw row including secret_enc; never return this to the HTTP layer."""
+    row = conn.execute("SELECT * FROM remote_hosts WHERE host_key = ?", (host_key,)).fetchone()
+    return dict(row) if row else None
+
+
+def public_remote_host(row: sqlite3.Row | dict[str, Any] | None, db_path: str | Path | None = None) -> dict[str, Any] | None:
+    """Strip encrypted credentials and expose only boolean "has_*" flags."""
+    if row is None:
+        return None
+    item = dict(row)
+    secret_enc = item.pop("secret_enc", None)
+    flags = {"has_password": False, "has_passphrase": False, "has_key_content": False}
+    if secret_enc:
+        try:
+            from .ssh_sync import secret_flags
+            flags = secret_flags(secret_enc, db_path=db_path)
+        except Exception:
+            pass
+    item.update(flags)
+    item["enabled"] = bool(item.get("enabled"))
+    item["auto_sync"] = bool(item.get("auto_sync"))
+    item["port"] = int(item.get("port") or 22)
+    item["interval_minutes"] = int(item.get("interval_minutes") or 30)
+    item["sessions_synced"] = int(item.get("sessions_synced") or 0)
+    item["events_synced"] = int(item.get("events_synced") or 0)
+    item["cursor"] = json_loads(item.get("cursor_json"), {}) or {}
+    return item
+
+
+def list_remote_hosts(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+    db_path = _connection_db_path(conn)
+    rows = conn.execute("SELECT * FROM remote_hosts ORDER BY id").fetchall()
+    return [public_remote_host(row, db_path=db_path) for row in rows]
+
+
+def get_remote_host(conn: sqlite3.Connection, host_key: str) -> dict[str, Any] | None:
+    row = get_remote_host_row(conn, host_key)
+    return public_remote_host(row, db_path=_connection_db_path(conn)) if row else None

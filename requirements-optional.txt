@@ -1,3 +1,9 @@
 # AgentTrail 仅使用 Python 标准库运行。
-# 可选依赖：DeepSeek Harness 会话为 .jsonl.zstd 压缩格式时用于解压。
+# 可选依赖：
+# - zstandard：DeepSeek Harness 会话为 .jsonl.zstd 压缩格式时用于解压。
 zstandard>=0.22
+# - paramiko：Mode B 远程主机同步使用，启用 SSH 密码认证、粘贴私钥认证
+#   与内置 SSH 传输（并复用 cryptography 的 Fernet 加密本机保存的凭据）。
+#   未安装时仍可通过系统 OpenSSH ssh 客户端使用 key_file / agent 认证；
+#   密码与粘贴私钥认证需要在连接前安装 paramiko。
+paramiko>=3.4

@@ -11,6 +11,7 @@ export const state = {
   permissions: { admin: false },
   settings: {},
   agents: [],
+  hosts: [],
   eventTypes: {},
   boot: null,
   route: null,
@@ -20,6 +21,7 @@ export const state = {
   importTimer: null,
   jobTimer: null,
   taskTimer: null,
+  hostTimer: null,
   searchTimer: null
 };
 
@@ -216,6 +218,31 @@ export function agentOptions(selected, includeAll) {
   let html = includeAll === false ? '' : '<option value="all">全部 Agent</option>';
   (state.agents || []).forEach(function (agent) {
     html += '<option value="' + attr(agent.key) + '"' + (selected === agent.key ? ' selected' : '') + '>' + esc(agent.name) + '</option>';
+  });
+  return html;
+}
+
+export function hostLabel(key) {
+  const value = String(key || 'local');
+  if (!value || value === 'local') return '本机';
+  const found = (state.hosts || []).find(function (host) { return host.host_key === value; });
+  return found ? (found.name || found.host_key) : value;
+}
+
+export function hostBadge(key) {
+  const value = String(key || 'local');
+  if (!value || value === 'local') {
+    return '<span class="badge neutral" title="本机档案库"><span class="dot"></span>本机</span>';
+  }
+  return '<span class="badge blue" title="远程主机 ' + attr(value) + '"><span class="dot"></span>' + esc(hostLabel(value)) + '</span>';
+}
+
+export function hostOptions(selected, includeAll) {
+  const current = selected || '';
+  let html = includeAll === false ? '' : '<option value="all"' + (!current || current === 'all' ? ' selected' : '') + '>全部主机</option>';
+  html += '<option value="local"' + (current === 'local' ? ' selected' : '') + '>本机</option>';
+  (state.hosts || []).forEach(function (host) {
+    html += '<option value="' + attr(host.host_key) + '"' + (current === host.host_key ? ' selected' : '') + '>' + esc(host.name || host.host_key) + '</option>';
   });
   return html;
 }

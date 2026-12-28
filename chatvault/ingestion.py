@@ -15,6 +15,7 @@ from .utils import (
     sha256_text,
     shorten,
     utc_now,
+    utc_now_precise,
 )
 
 ProgressFn = Callable[[int, str], None]
@@ -57,7 +58,7 @@ def upsert_session(conn: sqlite3.Connection, agent_key: str, session: dict[str, 
     external_id = str(session.get("external_id") or "").strip()
     if not external_id:
         raise ValueError("session external_id is empty")
-    now = utc_now()
+    now = utc_now_precise()
     existing = conn.execute(
         "SELECT * FROM sessions WHERE agent_key = ? AND external_id = ?",
         (agent_key, external_id),
@@ -72,15 +73,17 @@ def upsert_session(conn: sqlite3.Connection, agent_key: str, session: dict[str, 
     tokens_input = int(session.get("tokens_input") or 0)
     tokens_output = int(session.get("tokens_output") or 0)
     metadata = session.get("metadata") or {}
+    requested_host = str(session.get("host_key") or "").strip()
 
     if not existing:
         cursor = conn.execute(
             """INSERT INTO sessions
-            (agent_key, external_id, title, project, model, cwd, started_at, ended_at,
+            (agent_key, host_key, external_id, title, project, model, cwd, started_at, ended_at,
              tokens_input, tokens_output, source_path, metadata_json, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
-                agent_key, external_id, title or _session_fallback_title(agent_key, external_id, project),
+                agent_key, requested_host or "local", external_id,
+                title or _session_fallback_title(agent_key, external_id, project),
                 project, model, cwd, started_at, ended_at, tokens_input, tokens_output,
                 source_path, safe_json(metadata, 200_000) if metadata else None, now, now,
             ),
@@ -94,13 +97,17 @@ def upsert_session(conn: sqlite3.Connection, agent_key: str, session: dict[str, 
         or existing_title.startswith(f"{agent_key} ·")
         or existing_title.startswith("未命名")
     )
-    next_title = title if (title and (is_fallback or not existing_title)) else existing_title
+    # Remote spoke sessions are authoritative for their own title edits; local
+    # sources keep the old "never overwrite a real title" merge rule.
+    remote_host = requested_host if requested_host and requested_host != "local" else ""
+    next_host_key = remote_host or existing["host_key"] or "local"
+    next_title = title if (title and (remote_host or is_fallback or not existing_title)) else existing_title
     old_metadata = json_loads(existing["metadata_json"], {})
     if isinstance(metadata, dict) and metadata:
         old_metadata.update(metadata)
     conn.execute(
         """UPDATE sessions SET
-            title = ?, project = COALESCE(?, project), model = COALESCE(?, model),
+            host_key = ?, title = ?, project = COALESCE(?, project), model = COALESCE(?, model),
             cwd = COALESCE(?, cwd), source_path = COALESCE(?, source_path),
             started_at = CASE WHEN ? IS NULL THEN started_at
                               WHEN started_at IS NULL THEN ?
@@ -112,7 +119,7 @@ def upsert_session(conn: sqlite3.Connection, agent_key: str, session: dict[str, 
             metadata_json = ?, updated_at = ?
         WHERE id = ?""",
         (
-            next_title, project, model, cwd, source_path,
+            next_host_key, next_title, project, model, cwd, source_path,
             started_at, started_at, started_at, started_at,
             ended_at, ended_at, ended_at, ended_at,
             tokens_input, tokens_output,
@@ -180,6 +187,7 @@ def import_batch(conn: sqlite3.Connection, agent_key: str, batch: dict[str, Any]
         if session_id is None:
             session_id = upsert_session(conn, agent_key, {
                 "external_id": external_sid,
+                "host_key": batch.get("host_key"),
                 "source_path": batch.get("source_path"),
                 "title": _session_fallback_title(agent_key, external_sid, None),
                 "started_at": event.get("timestamp"),
@@ -303,7 +311,7 @@ def refresh_session_aggregates(conn: sqlite3.Connection, session_id: int) -> Non
             counts["first_at"], counts["first_at"], counts["first_at"], counts["first_at"],
             counts["last_at"], counts["last_at"], counts["last_at"], counts["last_at"],
             int(counts["tokens_in"] or 0), int(counts["tokens_out"] or 0),
-            utc_now(), session_id,
+            utc_now_precise(), session_id,
         ),
     )
 

@@ -16,11 +16,44 @@ import zipfile
 from pathlib import Path
 from urllib.parse import quote
 
+from chatvault import ssh_sync
 from chatvault.constants import AGENT_DEFINITIONS, API_REVISION
 from chatvault.db import connection, init_db
 from chatvault.ingestion import import_batch
 from chatvault.jobs import get_job_manager
 from chatvault.server import create_server
+
+
+def local_ssh_factory(spoke_path: Path, fingerprint: str = "SHA256:http-test"):
+    """Fake SSH transport that runs the real remote scripts against a local DB."""
+
+    class LocalTransport(ssh_sync.SshTransport):
+        def __init__(self, host, secret=None, **kwargs):
+            super().__init__(host, secret, **kwargs)
+            self.fingerprint = fingerprint
+
+        def run_python(self, script: str, payload: dict) -> bytes:
+            import subprocess
+            import sys
+
+            request = dict(payload)
+            if not str(request.get("db_path") or "").strip():
+                request["db_path"] = str(spoke_path)
+            proc = subprocess.run(
+                [sys.executable, "-c", script],
+                input=json.dumps(request, ensure_ascii=False).encode("utf-8"),
+                capture_output=True,
+                timeout=60,
+                shell=False,
+            )
+            if proc.returncode != 0:
+                raise ssh_sync.SshSyncError(proc.stderr.decode("utf-8", "replace").strip() or "remote script failed")
+            return proc.stdout
+
+    def factory(host, secret=None, **kwargs):
+        return LocalTransport(host, secret, **kwargs)
+
+    return factory
 
 
 class HTTPTests(unittest.TestCase):
@@ -361,6 +394,265 @@ class HTTPTests(unittest.TestCase):
             self.assertIsNotNone(session)
             self.assertEqual(session["title"], "远端会话")
             self.assertEqual(session["project"], "remote")
+
+
+    def test_06_remote_hosts_api_and_sync(self):
+        admin = self.opener()
+        status, _ = self.login(admin, "admin", "test-admin-123")
+        self.assertEqual(status, 200)
+        status, _ = self.call(
+            admin, "/api/users", "POST",
+            {"username": "viewer", "password": "viewer-123", "role": "viewer"},
+        )
+        self.assertIn(status, (201, 400, 409))
+        viewer = self.opener()
+        status, _ = self.login(viewer, "viewer", "viewer-123")
+        self.assertEqual(status, 200)
+
+        spoke_db = Path(self.temp.name) / "http-spoke.db"
+        init_db(spoke_db)
+        with connection(spoke_db) as conn:
+            import_batch(conn, "codex", {
+                "source_path": "spoke.jsonl",
+                "sessions": [{
+                    "external_id": "remote-http-1", "title": "远程 SSH 会话",
+                    "project": "remote-demo", "started_at": "2026-11-04T01:00:00Z",
+                }],
+                "events": [
+                    {
+                        "session_external_id": "remote-http-1", "type": "user_message",
+                        "source_event_id": "ru1", "sequence": 1,
+                        "timestamp": "2026-11-04T01:00:00Z", "content": "remote hello",
+                    },
+                    {
+                        "session_external_id": "remote-http-1", "type": "assistant_message",
+                        "source_event_id": "ra1", "sequence": 2,
+                        "timestamp": "2026-11-04T01:01:00Z", "content": "remote world",
+                    },
+                ],
+                "errors": [],
+            })
+            conn.commit()
+
+        with connection(self.db_path) as conn:
+            events_before = conn.execute("SELECT COUNT(*) FROM events").fetchone()[0]
+
+        original_factory = ssh_sync.DEFAULT_TRANSPORT_FACTORY
+        ssh_sync.DEFAULT_TRANSPORT_FACTORY = local_ssh_factory(spoke_db)
+        try:
+            # Viewer is denied admin-only host APIs.
+            for method, path, body in (
+                ("GET", "/api/hosts", None),
+                ("GET", "/api/hosts/runs", None),
+                ("POST", "/api/hosts", {"host_key": "nope"}),
+                ("POST", "/api/hosts/spoke-1/sync", {}),
+            ):
+                status, payload = self.call(viewer, path, method, body)
+                self.assertEqual(status, 403, (method, path, payload))
+
+            base = {
+                "host_key": "spoke-1",
+                "name": "Spoke One",
+                "hostname": "spoke.example.com",
+                "port": 22,
+                "username": "spoke",
+                "auth_type": "password",
+                "password": "spoke-secret-pw",
+                "remote_db_path": str(spoke_db),
+                "enabled": True,
+                "auto_sync": True,
+                "interval_minutes": 30,
+            }
+
+            # CSRF check on mutating host APIs.
+            status, payload = self.call(admin, "/api/hosts", "POST", base, csrf=False)
+            self.assertEqual(status, 403)
+            self.assertEqual(payload["error"]["code"], "csrf")
+
+            # Strict validation.
+            invalid_cases = [
+                {**base, "host_key": "bad key"},
+                {**base, "host_key": "-leading"},
+                {**base, "hostname": "host; rm -rf /"},
+                {**base, "hostname": "host name"},
+                {**base, "port": 0},
+                {**base, "port": 70000},
+                {**base, "port": "22x"},
+                {**base, "username": "bad user"},
+                {**base, "auth_type": "bogus"},
+                {**base, "interval_minutes": 0},
+                {**base, "interval_minutes": 1441},
+                {**base, "password": ""},
+                {**base, "enabled": "yes"},
+            ]
+            for body in invalid_cases:
+                status, payload = self.call(admin, "/api/hosts", "POST", body)
+                self.assertEqual(status, 400, (body, payload))
+
+            # Unsaved connection test + DB probe (empty host_key is ignored).
+            status, payload = self.call(admin, "/api/hosts/test", "POST", {**base, "host_key": ""})
+            self.assertEqual(status, 200, payload)
+            result = payload["data"]["result"]
+            self.assertEqual(result["fingerprint"], "SHA256:http-test")
+            self.assertEqual(result["sessions_count"], 1)
+            self.assertEqual(result["events_count"], 2)
+            self.assertEqual(result["agents"], ["codex"])
+            self.assertEqual(Path(result["resolved_db_path"]), spoke_db.resolve())
+
+            bad_db = Path(self.temp.name) / "not-agenttrail.db"
+            bad_db.write_bytes(b"not a sqlite database")
+            status, payload = self.call(
+                admin, "/api/hosts/test", "POST",
+                {**base, "host_key": "", "remote_db_path": str(bad_db)},
+            )
+            self.assertEqual(status, 400, payload)
+            self.assertEqual(payload["error"]["code"], "test_failed")
+
+            # Create host, ensure secrets never leave the server.
+            status, payload = self.call(admin, "/api/hosts", "POST", base)
+            self.assertEqual(status, 201, payload)
+            item = payload["data"]["item"]
+            self.assertEqual(item["host_key"], "spoke-1")
+            self.assertTrue(item["has_password"])
+            self.assertFalse(item["has_passphrase"])
+            self.assertFalse(item["has_key_content"])
+            self.assertNotIn("secret_enc", item)
+            self.assertNotIn("password", item)
+            self.assertNotIn("passphrase", item)
+            self.assertNotIn("private_key", item)
+
+            status, payload = self.call(admin, "/api/hosts", "POST", base)
+            self.assertEqual(status, 409)
+
+            with connection(self.db_path) as conn:
+                raw = conn.execute("SELECT secret_enc FROM remote_hosts WHERE host_key = 'spoke-1'").fetchone()
+                self.assertTrue(raw["secret_enc"])
+                self.assertNotIn("spoke-secret-pw", raw["secret_enc"])
+
+            status, payload = self.call(admin, "/api/hosts")
+            self.assertEqual(status, 200)
+            items = payload["data"]["items"]
+            self.assertEqual(len(items), 1)
+            self.assertNotIn("secret_enc", items[0])
+            self.assertTrue(items[0]["has_password"])
+            self.assertIn("default_db_path", payload["data"])
+
+            # Edit keeps the stored password when the field is left blank.
+            status, payload = self.call(
+                admin, "/api/hosts/spoke-1", "PATCH",
+                {"name": "Spoke Renamed", "password": "", "interval_minutes": 45},
+            )
+            self.assertEqual(status, 200, payload)
+            edited = payload["data"]["item"]
+            self.assertEqual(edited["name"], "Spoke Renamed")
+            self.assertEqual(edited["interval_minutes"], 45)
+            self.assertTrue(edited["has_password"])
+            self.assertNotIn("secret_enc", edited)
+
+            # Bootstrap and meta expose only the sanitized host summary.
+            for path in ("/api/bootstrap", "/api/meta"):
+                status, payload = self.call(admin, path)
+                self.assertEqual(status, 200)
+                hosts = payload["data"]["hosts"]
+                self.assertEqual(len(hosts), 1)
+                self.assertEqual(set(hosts[0].keys()), {"host_key", "name", "enabled", "status"})
+                self.assertEqual(hosts[0]["host_key"], "spoke-1")
+                self.assertEqual(hosts[0]["name"], "Spoke Renamed")
+
+            # Saved host connection test records the TOFU fingerprint.
+            status, payload = self.call(admin, "/api/hosts/spoke-1/test", "POST", {})
+            self.assertEqual(status, 200, payload)
+            self.assertEqual(payload["data"]["item"]["host_fingerprint"], "SHA256:http-test")
+            self.assertEqual(payload["data"]["item"]["status"], "ok")
+            self.assertNotIn("secret_enc", payload["data"]["item"])
+
+            # Sync through the job queue, then verify the merged session.
+            status, payload = self.call(admin, "/api/hosts/spoke-1/sync", "POST", {})
+            self.assertEqual(status, 202, payload)
+            run_id = payload["data"]["run_id"]
+            deadline = time.time() + 15
+            detail = None
+            while time.time() < deadline:
+                status, payload = self.call(admin, "/api/hosts/runs?host=spoke-1")
+                self.assertEqual(status, 200)
+                runs = payload["data"]["items"]
+                detail = next((run for run in runs if run["id"] == run_id), None)
+                if detail and detail["status"] not in ("queued", "running"):
+                    break
+                time.sleep(0.15)
+            self.assertIsNotNone(detail)
+            self.assertEqual(detail["status"], "success", detail)
+            self.assertEqual(detail["sessions_synced"], 1)
+            self.assertEqual(detail["events_inserted"], 2)
+            self.assertEqual(detail["progress"], 100)
+
+            status, payload = self.call(admin, "/api/hosts")
+            host_item = payload["data"]["items"][0]
+            self.assertEqual(host_item["status"], "ok")
+            self.assertEqual(host_item["sessions_synced"], 1)
+            self.assertEqual(host_item["events_synced"], 2)
+            self.assertTrue(host_item["cursor"].get("after_updated_at"))
+
+            status, payload = self.call(admin, "/api/sessions?host=spoke-1")
+            self.assertEqual(status, 200)
+            remote_sessions = payload["data"]["items"]
+            self.assertEqual(payload["data"]["total"], 1)
+            self.assertEqual(remote_sessions[0]["external_id"], "remote-http-1")
+            self.assertEqual(remote_sessions[0]["host_key"], "spoke-1")
+            self.assertEqual(remote_sessions[0]["title"], "远程 SSH 会话")
+
+            status, payload = self.call(admin, "/api/sessions?host=local")
+            self.assertEqual(status, 200)
+            self.assertGreaterEqual(payload["data"]["total"], 1)
+            self.assertTrue(all(item["host_key"] == "local" for item in payload["data"]["items"]))
+            self.assertNotIn("remote-http-1", [item["external_id"] for item in payload["data"]["items"]])
+
+            # Reset cursor and verify sync-all re-runs idempotently.
+            status, payload = self.call(admin, "/api/hosts/spoke-1/reset", "POST", {})
+            self.assertEqual(status, 200)
+            status, payload = self.call(admin, "/api/hosts")
+            self.assertEqual(payload["data"]["items"][0]["cursor"], {})
+
+            status, payload = self.call(admin, "/api/hosts/sync-all", "POST", {})
+            self.assertEqual(status, 202, payload)
+            sync_all_items = payload["data"]["items"]
+            self.assertEqual(len(sync_all_items), 1)
+            rerun_id = sync_all_items[0]["run_id"]
+            self.assertIsNotNone(rerun_id)
+            deadline = time.time() + 15
+            rerun = None
+            while time.time() < deadline:
+                status, payload = self.call(admin, "/api/hosts/runs?host=spoke-1&limit=5")
+                self.assertEqual(status, 200)
+                rerun = next((run for run in payload["data"]["items"] if run["id"] == rerun_id), None)
+                if rerun and rerun["status"] not in ("queued", "running"):
+                    break
+                time.sleep(0.15)
+            self.assertIsNotNone(rerun)
+            self.assertEqual(rerun["status"], "success", rerun)
+            self.assertEqual(rerun["events_inserted"], 0)
+            self.assertEqual(rerun["duplicates"], 2)
+            with connection(self.db_path) as conn:
+                self.assertEqual(
+                    conn.execute("SELECT COUNT(*) FROM sessions WHERE host_key = 'spoke-1'").fetchone()[0], 1
+                )
+                self.assertEqual(
+                    conn.execute("SELECT COUNT(*) FROM events").fetchone()[0], events_before + 2
+                )
+
+            # Delete host and confirm 404 afterwards.
+            status, payload = self.call(admin, "/api/hosts/spoke-1", "DELETE")
+            self.assertEqual(status, 200)
+            status, payload = self.call(admin, "/api/hosts/spoke-1", "DELETE")
+            self.assertEqual(status, 404)
+            status, payload = self.call(admin, "/api/hosts/spoke-1/sync", "POST", {})
+            self.assertEqual(status, 404)
+            status, payload = self.call(admin, "/api/hosts")
+            self.assertEqual(payload["data"]["items"], [])
+            status, payload = self.call(admin, "/api/sessions?host=spoke-1")
+            self.assertEqual(payload["data"]["total"], 1)
+        finally:
+            ssh_sync.DEFAULT_TRANSPORT_FACTORY = original_factory
 
 
 if __name__ == "__main__":

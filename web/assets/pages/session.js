@@ -1,6 +1,6 @@
 import {
   api, state, isCurrent, setView, emptyState, icon, esc, attr, num, compact,
-  agentGlyph, agentMeta, eventMeta, eventTypeLabel, eventIconName, fmtDate, fmtFull,
+  agentGlyph, agentMeta, hostBadge, hostLabel, eventMeta, eventTypeLabel, eventIconName, fmtDate, fmtFull,
   fmtTime, fmtDuration, relTime, formatRichText, prettyJson, toolSummary, pagination,
   hrefFor, toQuery, navigate, showToast, showModal, copyText, truncate
 } from '../core.js';
@@ -77,7 +77,7 @@ function draw(data, query, id, signal) {
   const meta = session.metadata || {};
   const header = '<div class="detail-head"><a class="back-link" href="' + hrefFor('sessions', { agent: session.agent_key }) + '">' + icon('arrow-left') + '<span>返回会话列表</span></a>' +
     '<div class="detail-title-row">' + agentGlyph(agent) +
-    '<div class="detail-title-main"><h1>' + esc(session.title || '未命名会话') + '</h1><div class="detail-meta"><span>' + esc(session.agent_name) + '</span><span class="sep"></span><span>' + esc(session.project || '未标注项目') + '</span><span class="sep"></span><span>' + fmtFull(session.started_at) + '</span><span class="sep"></span><span>' + fmtDuration(session.started_at, session.ended_at) + '</span>' + (session.model ? '<span class="sep"></span><span class="mono">' + esc(session.model) + '</span>' : '') + '</div></div>' +
+    '<div class="detail-title-main"><h1>' + esc(session.title || '未命名会话') + '</h1><div class="detail-meta"><span>' + esc(session.agent_name) + '</span><span class="sep"></span>' + hostBadge(session.host_key) + '<span class="sep"></span><span>' + esc(session.project || '未标注项目') + '</span><span class="sep"></span><span>' + fmtFull(session.started_at) + '</span><span class="sep"></span><span>' + fmtDuration(session.started_at, session.ended_at) + '</span>' + (session.model ? '<span class="sep"></span><span class="mono">' + esc(session.model) + '</span>' : '') + '</div></div>' +
     '<div class="detail-actions"><button class="btn btn-ghost btn-sm" data-copy-link title="复制当前链接">' + icon('copy') + '<span>复制链接</span></button><button class="btn btn-primary btn-sm" data-export-session="' + session.id + '" data-export-title="' + attr(session.title || '') + '">' + icon('download') + '<span>导出本会话</span></button></div></div></div>';
 
   const summary = '<div class="summary-strip">' +
@@ -122,6 +122,7 @@ function draw(data, query, id, signal) {
 
   const metaPanel = '<section class="panel meta-card"><div class="panel-head"><div><h2 class="panel-title">会话信息</h2><p class="panel-sub">来源元数据与聚合指标</p></div></div><div class="panel-body"><div class="meta-list">' +
     metaItem('来源 Agent', session.agent_name) +
+    metaItem('来源主机', hostLabel(session.host_key)) +
     metaItem('项目', session.project || '—') +
     metaItem('模型', session.model || '—') +
     metaItem('开始时间', fmtFull(session.started_at)) +
