@@ -655,5 +655,70 @@ class HTTPTests(unittest.TestCase):
             ssh_sync.DEFAULT_TRANSPORT_FACTORY = original_factory
 
 
+class ParentSessionHTTPTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.temp = tempfile.TemporaryDirectory()
+        cls.db_path = Path(cls.temp.name) / "parent-session.db"
+        os.environ["AGENTTRAIL_ADMIN_PASSWORD"] = "test-admin-123"
+        init_db(cls.db_path)
+        with connection(cls.db_path) as conn:
+            import_batch(conn, "opencode", {
+                "source_path": "/tmp/opencode.db",
+                "sessions": [
+                    {"external_id": "ses_parent", "title": "父会话", "project": "demo",
+                     "metadata": {"parent_id": None}},
+                    {"external_id": "ses_child", "title": "子代理会话", "project": "demo",
+                     "metadata": {"parent_id": "ses_parent"}},
+                ],
+                "events": [
+                    {"session_external_id": "ses_parent", "type": "user_message",
+                     "source_event_id": "u1", "sequence": 1, "timestamp": "2026-11-03T01:00:00Z", "content": "父问题"},
+                    {"session_external_id": "ses_child", "type": "user_message",
+                     "source_event_id": "u2", "sequence": 1, "timestamp": "2026-11-03T01:01:00Z", "content": "子任务"},
+                ],
+                "errors": [],
+            })
+            conn.commit()
+        cls.server, cls.info = create_server("127.0.0.1", 0, db_path=cls.db_path, disable_scheduler=True)
+        cls.base = f"http://127.0.0.1:{cls.info['port']}"
+        cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
+        cls.thread.start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.server_close()
+        cls.thread.join(timeout=5)
+        cls.temp.cleanup()
+        os.environ.pop("AGENTTRAIL_ADMIN_PASSWORD", None)
+
+    def _call(self, opener, path):
+        with opener.open(self.base + path, timeout=15) as response:
+            return response.status, json.loads(response.read())
+
+    def test_child_session_exposes_parent_link(self):
+        opener = urllib.request.build_opener(
+            urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar())
+        )
+        payload = json.dumps({"username": "admin", "password": "test-admin-123"}).encode()
+        request = urllib.request.Request(
+            self.base + "/api/auth/login", data=payload, method="POST",
+            headers={"Content-Type": "application/json", "X-AgentTrail-Request": "1"},
+        )
+        with opener.open(request, timeout=15) as response:
+            self.assertEqual(response.status, 200)
+        status, sessions = self._call(opener, "/api/sessions?agent=opencode")
+        self.assertEqual(status, 200)
+        by_ext = {item["external_id"]: item for item in sessions["data"]["items"]}
+        status, detail = self._call(opener, f"/api/sessions/{by_ext['ses_child']['id']}")
+        self.assertEqual(status, 200)
+        self.assertEqual(detail["data"]["parent_session"]["external_id"], "ses_parent")
+        self.assertEqual(detail["data"]["parent_session"]["title"], "父会话")
+        status, parent_detail = self._call(opener, f"/api/sessions/{by_ext['ses_parent']['id']}")
+        self.assertEqual(status, 200)
+        self.assertIsNone(parent_detail["data"]["parent_session"])
+
+
 if __name__ == "__main__":
     unittest.main()

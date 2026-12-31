@@ -1243,5 +1243,161 @@ class ZCodeCollectorTests(unittest.TestCase):
         self.assertEqual(sources[0].source_type, "sqlite")
 
 
+class OpenCodeSqliteTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.db_path = Path(self.temp.name) / "opencode.db"
+        self._make_db()
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def _make_db(self):
+        conn = sqlite3.connect(self.db_path)
+        try:
+            conn.executescript(
+                """
+                CREATE TABLE project (id TEXT PRIMARY KEY, name TEXT, worktree TEXT);
+                CREATE TABLE session_v2 (
+                    id TEXT PRIMARY KEY, project_id TEXT NOT NULL, parent_id TEXT,
+                    slug TEXT NOT NULL, directory TEXT NOT NULL, title TEXT, version TEXT NOT NULL,
+                    cost REAL DEFAULT 0, tokens_input INTEGER DEFAULT 0, tokens_output INTEGER DEFAULT 0,
+                    agent TEXT, model TEXT, time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL
+                );
+                CREATE TABLE session_message (
+                    id TEXT PRIMARY KEY, session_id TEXT NOT NULL, type TEXT NOT NULL,
+                    seq INTEGER NOT NULL, time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL,
+                    data TEXT NOT NULL
+                );
+                CREATE TABLE session_part (
+                    message_id TEXT NOT NULL, session_id TEXT NOT NULL, ordinal INTEGER NOT NULL,
+                    type TEXT NOT NULL, call_id TEXT, time_created INTEGER NOT NULL,
+                    time_updated INTEGER NOT NULL, data TEXT NOT NULL,
+                    PRIMARY KEY (message_id, ordinal)
+                );
+                """
+            )
+            conn.execute("INSERT INTO project(id, name, worktree) VALUES ('p1', 'demo', '/work/demo')")
+            conn.execute(
+                "INSERT INTO session_v2 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                ("ses_root", "p1", None, "root", "/work/demo", "主会话", "2.6.7", 0, 100, 20,
+                 "build", '{"id":"deepseek-v4"}', 1786000000000, 1786000010000),
+            )
+            conn.execute(
+                "INSERT INTO session_v2 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                ("ses_child", "p1", "ses_root", "child", "/work/demo", "子会话", "2.6.7", 0, 10, 5,
+                 "general", '{"id":"deepseek-v4"}', 1786000020000, 1786000030000),
+            )
+            conn.executemany(
+                "INSERT INTO session_message VALUES (?,?,?,?,?,?,?)",
+                [
+                    ("m_u", "ses_root", "user", 0, 1786000000000, 1786000000000,
+                     json.dumps({"text": "零件格式问题"}, ensure_ascii=False)),
+                    ("m_a", "ses_root", "assistant", 1, 1786000001000, 1786000009000,
+                     json.dumps({"agent": "build", "model": {"id": "deepseek-v4"},
+                                 "content": [], "tokens": {"input": 50, "output": 7}}, ensure_ascii=False)),
+                    ("m_inline", "ses_root", "assistant", 2, 1786000011000, 1786000011000,
+                     json.dumps({"agent": "build", "model": {"id": "deepseek-v4"},
+                                 "content": [{"type": "text", "text": "内联优先"}]}, ensure_ascii=False)),
+                    ("m_empty", "ses_root", "assistant", 3, 1786000012000, 1786000012000,
+                     json.dumps({"agent": "build", "content": []})),
+                    ("c_u", "ses_child", "user", 0, 1786000020000, 1786000020000,
+                     json.dumps({"text": "子代理任务"})),
+                    ("c_a", "ses_child", "assistant", 1, 1786000030000, 1786000030000,
+                     json.dumps({"agent": "general", "model": {"id": "deepseek-v4"},
+                                 "content": [{"type": "text", "text": "旧格式回答"}]}, ensure_ascii=False)),
+                ],
+            )
+            conn.executemany(
+                "INSERT INTO session_part VALUES (?,?,?,?,?,?,?,?)",
+                [
+                    ("m_a", "ses_root", 0, "reasoning", None, 1786000005000, 1786000005000,
+                     json.dumps({"type": "reasoning", "text": "不在事件里的推理"})),
+                    ("m_a", "ses_root", 1, "text", None, 1786000006000, 1786000006000,
+                     json.dumps({"type": "text", "text": "零件格式回答"}, ensure_ascii=False)),
+                    ("m_a", "ses_root", 2, "tool", "call_1", 1786000007000, 1786000007000,
+                     json.dumps({"type": "tool", "id": "call_1", "name": "bash",
+                                 "state": {"status": "completed", "input": {"command": "ls"},
+                                           "content": [{"type": "text", "text": "a.txt"}]},
+                                 "time": {"created": 1786000006500, "completed": 1786000007000}})),
+                    ("m_a", "ses_root", 3, "tool", "call_2", 1786000008000, 1786000008000,
+                     json.dumps({"type": "tool", "id": "call_2", "name": "read",
+                                 "state": {"status": "error", "input": {"path": "x"},
+                                           "content": "File not found"}})),
+                    ("m_inline", "ses_root", 0, "text", None, 1786000011000, 1786000011000,
+                     json.dumps({"type": "text", "text": "不应采集的 part"}, ensure_ascii=False)),
+                ],
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    def _collect(self, state=None):
+        stat = self.db_path.stat()
+        return collect_source(
+            "opencode", Source(str(self.db_path), "sqlite", stat.st_size, stat.st_mtime_ns), state
+        )
+
+    def test_session_part_format_and_inline_precedence(self):
+        batch, cursor = self._collect()
+        by_type = {}
+        for event in batch["events"]:
+            by_type.setdefault(event["type"], []).append(event)
+        self.assertEqual(set(by_type), {"user_message", "assistant_message", "tool_call", "tool_result"})
+        self.assertEqual([e["content"] for e in by_type["user_message"]], ["零件格式问题", "子代理任务"])
+        self.assertEqual(
+            [e["content"] for e in by_type["assistant_message"]],
+            ["零件格式回答", "内联优先", "旧格式回答"],
+        )
+        self.assertEqual(len(by_type["tool_call"]), 2)
+        self.assertEqual(len(by_type["tool_result"]), 2)
+        call_ids = {e["tool_call_id"] for e in by_type["tool_call"]}
+        self.assertEqual(call_ids, {"call_1", "call_2"})
+        results = {e["tool_call_id"]: e for e in by_type["tool_result"]}
+        self.assertEqual(results["call_1"]["content"], "a.txt")
+        self.assertEqual(results["call_1"]["tool_status"], "success")
+        self.assertEqual(results["call_2"]["tool_status"], "error")
+        self.assertEqual(results["call_2"]["content"], "File not found")
+        self.assertNotIn("不在事件里的推理", [e["content"] for e in batch["events"]])
+        self.assertFalse(any("不应采集的 part" in (e["content"] or "") for e in batch["events"]))
+        self.assertEqual(cursor["parser_version"], 2)
+        sessions = {s["external_id"]: s for s in batch["sessions"]}
+        self.assertIsNone(sessions["ses_root"]["metadata"].get("parent_id"))
+        self.assertEqual(sessions["ses_child"]["metadata"].get("parent_id"), "ses_root")
+
+    def test_old_cursor_triggers_full_rescan_then_incremental(self):
+        first, cursor = self._collect({"updated_ms": 1786009999999, "done": True})
+        self.assertGreater(len(first["events"]), 0)
+        self.assertEqual(cursor["parser_version"], 2)
+        self.assertEqual(cursor["updated_ms"], 1786000030000)
+        second, second_cursor = self._collect(cursor)
+        self.assertEqual(second["events"], [])
+        self.assertEqual(second["sessions"], [])
+        self.assertEqual(second_cursor["updated_ms"], cursor["updated_ms"])
+        self.assertEqual(second_cursor["parser_version"], 2)
+
+    def test_part_only_update_is_picked_up_incrementally(self):
+        _, cursor = self._collect()
+        conn = sqlite3.connect(self.db_path)
+        try:
+            row = conn.execute(
+                "SELECT data FROM session_part WHERE message_id = 'm_a' AND ordinal = 2"
+            ).fetchone()
+            data = json.loads(row[0])
+            data["state"]["content"] = [{"type": "text", "text": "late output"}]
+            conn.execute(
+                "UPDATE session_part SET data = ?, time_updated = ? WHERE message_id = 'm_a' AND ordinal = 2",
+                (json.dumps(data, ensure_ascii=False), 1786000050000),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        updated, updated_cursor = self._collect(cursor)
+        results = [e for e in updated["events"] if e["type"] == "tool_result" and e["tool_call_id"] == "call_1"]
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0]["content"], "late output")
+        self.assertEqual(updated_cursor["updated_ms"], 1786000050000)
+
+
 if __name__ == "__main__":
     unittest.main()

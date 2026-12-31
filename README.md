@@ -263,7 +263,7 @@ data/                       # 运行时数据库、备份、日志（gitignore�
 |---|---|---|---|
 | Codex | `~/.codex/sessions`、`~/.codex/archived_sessions` | rollout JSONL | `response_item.message`、`function_call`、`function_call_output`；兼容 `event_msg.item_completed` 兜底 |
 | Claude Code | `~/.claude/projects` | projects JSONL | `message.content` 中的 `text` / `tool_use` / `tool_result` |
-| OpenCode | `~/.local/share/opencode/opencode.db`、`~/.local/share/opencode-linux/opencode.db` | SQLite 只读 | `session_v2` + `session_message`；从 assistant content blocks 提取工具及结果 |
+| OpenCode | `~/.local/share/opencode/opencode.db`、`~/.local/share/opencode-linux/opencode.db` | SQLite 只读 | `session_v2` + `session_message` + `session_part`；兼容内联 content blocks 与新格式分表 parts；`parent_id` 记录子代理父子关系 |
 | WorkBuddy | `~/.workbuddy/projects` | projects JSONL | 兼容 CodeBuddy 消息结构；顶层 `function_call / function_call_result` 映射为工具链；清理 `<system-reminder>`，提取 `<user_query>` |
 | DeepSeek Harness | `~/.dsh/sessions` | `session.v4.jsonl.zstd` | `user/message`、`assistant/message`、`tool/result`；流式解压所有 zstd frame |
 | ZCode | `~/.zcode/cli/db`、`~/.zcode/sessions`、`~/.zcode/projects` | SQLite 只读（兼容 JSON / JSONL） | `session` + `message` + `part`：`text` → 消息、`reasoning` → 带 reasoning 标记的消息、`tool` → tool_call / tool_result；`model_usage` 汇总 token |
@@ -298,7 +298,7 @@ data/                       # 运行时数据库、备份、日志（gitignore�
 2. **文件级增量**：
    - 未压缩 JSONL：按字节游标读取，只消费最后一个完整换行之前的内容；
    - zstd / 整文件 JSON：文件大小或 mtime 变化时重扫；
-   - OpenCode：按 `session_message.time_updated` 增量查询。
+   - OpenCode：按 `session_message.time_updated` 或关联 `session_part.time_updated` 增量查询；采集器版本升级（`parser_version`）时自动全量重扫回填。
 3. **事件级幂等**：为每个事件生成稳定 fingerprint，写入 `events` 唯一索引；重复扫描进入 `duplicates` 统计，不重复入库。
 4. **游标安全**：文件缩短自动从 0 重读；解析错误保留错误信息，已消费部分不会重复。
 5. **可重建**：可在 Agent 配置中重置游标，下次同步重新扫描；fingerprint 保证结果一致。

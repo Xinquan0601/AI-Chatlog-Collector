@@ -287,27 +287,144 @@ def _as_dict(value: Any) -> dict[str, Any]:
     return value if isinstance(value, dict) else {}
 
 
+_OPENCODE_PARSER_VERSION = 2
+_OPENCODE_PART_CHUNK = 500
+
+
+def _emit_opencode_assistant_blocks(
+    batch: Any,
+    session_id: str,
+    message_id: str,
+    seq: int,
+    timestamp: Any,
+    model: str | None,
+    data: dict[str, Any],
+    blocks: list[Any],
+    call_id_fallbacks: dict[int, str] | None = None,
+) -> None:
+    text = ""
+    tokens = data.get("tokens") if isinstance(data.get("tokens"), dict) else {}
+    seq_base = int(seq or 0) * 1000
+    for block_index, block in enumerate(blocks):
+        if not isinstance(block, dict):
+            continue
+        block_type = str(block.get("type") or "")
+        if block_type == "text":
+            block_text = block.get("text") or ""
+            if block_text:
+                text = (text + "\n\n" + block_text).strip()
+        elif block_type == "tool":
+            call_id = (
+                block.get("id")
+                or (call_id_fallbacks or {}).get(block_index)
+                or f"{message_id}:tool:{block_index}"
+            )
+            tool_state = _as_dict(block.get("state"))
+            status = tool_state.get("status") or ("completed" if tool_state.get("completed") else "requested")
+            batch.event(
+                session_id, "tool_call",
+                source_event_id=f"{message_id}:call:{block_index}",
+                timestamp=timestamp,
+                content="",
+                tool_name=block.get("name") or "unknown",
+                tool_call_id=call_id,
+                tool_status=status,
+                tool_input=tool_state.get("input"),
+                model=model,
+                raw=block,
+                sequence=seq_base + block_index + 1,
+            )
+            output_blocks = tool_state.get("content")
+            if output_blocks is None:
+                output_blocks = tool_state.get("output")
+            output_text = ""
+            if isinstance(output_blocks, str):
+                output_text = output_blocks
+            elif isinstance(output_blocks, list):
+                from .utils import text_from_blocks
+                output_text = text_from_blocks(output_blocks)
+            elif output_blocks is not None:
+                output_text = safe_json(output_blocks) or str(output_blocks)
+            if output_text or status in {"completed", "error", "failed"}:
+                block_time = block.get("time") if isinstance(block.get("time"), dict) else {}
+                batch.event(
+                    session_id, "tool_result",
+                    source_event_id=f"{message_id}:result:{block_index}",
+                    timestamp=block_time.get("completed") if block_time else timestamp,
+                    content=output_text or "",
+                    tool_name=block.get("name") or "unknown",
+                    tool_call_id=call_id,
+                    tool_status="error" if status in {"error", "failed"} else "success",
+                    metadata={"json": tool_state.get("metadata")},
+                    raw=block,
+                    sequence=seq_base + block_index + 2,
+                )
+    if text:
+        batch.event(
+            session_id, "assistant_message",
+            source_event_id=f"{message_id}:text",
+            timestamp=timestamp,
+            content=text,
+            model=model,
+            tokens_input=tokens.get("input"),
+            tokens_output=tokens.get("output"),
+            metadata={"agent": data.get("agent")},
+            raw=data,
+            sequence=seq_base + 900,
+        )
+
+
 def collect_opencode_source(source: Source, state: dict[str, Any] | None) -> tuple[dict[str, Any], dict[str, Any]]:
     path = Path(source.path)
     cursor = dict(state or {})
-    last_updated = int(cursor.get("updated_ms") or 0)
+    try:
+        parser_version = int(cursor.get("parser_version") or 0)
+    except (TypeError, ValueError):
+        parser_version = 0
+    # Bump version forces one full re-scan so historical messages stored in
+    # session_part (new OpenCode layout) get backfilled. Fingerprints keep this
+    # idempotent for events already archived.
+    last_updated = 0 if parser_version < _OPENCODE_PARSER_VERSION else int(cursor.get("updated_ms") or 0)
     uri_path = path.as_posix().replace("?", "%3F").replace("#", "%23")
     conn = sqlite3.connect(f"file:{uri_path}?mode=ro", uri=True, timeout=20)
     conn.row_factory = sqlite3.Row
     try:
+        conn.execute("BEGIN")
         tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         if "session_v2" not in tables or "session_message" not in tables:
             raise RuntimeError(
                 "未识别的 OpenCode 数据库结构（需要 session_v2 / session_message 表）。"
                 "请确认已升级到新版 OpenCode，或配置其他数据源。"
             )
-        messages = conn.execute(
-            """SELECT id, session_id, type, seq, time_created, time_updated, data
-               FROM session_message WHERE time_updated > ? ORDER BY time_created, seq""",
-            (last_updated,),
-        ).fetchall()
+        has_session_part = "session_part" in tables
+        if has_session_part:
+            messages = conn.execute(
+                """SELECT m.id, m.session_id, m.type, m.seq, m.time_created, m.time_updated, m.data
+                   FROM session_message m
+                   WHERE m.time_updated > ?
+                      OR EXISTS (
+                          SELECT 1 FROM session_part sp
+                          WHERE sp.message_id = m.id AND sp.time_updated > ?
+                      )
+                   ORDER BY m.time_created, m.seq""",
+                (last_updated, last_updated),
+            ).fetchall()
+        else:
+            messages = conn.execute(
+                """SELECT id, session_id, type, seq, time_created, time_updated, data
+                   FROM session_message WHERE time_updated > ? ORDER BY time_created, seq""",
+                (last_updated,),
+            ).fetchall()
         if not messages:
-            return {"agent_key": "opencode", "source_path": source.path, "sessions": [], "events": [], "errors": []}, cursor
+            return {
+                "agent_key": "opencode", "source_path": source.path, "sessions": [], "events": [], "errors": []
+            }, {
+                "updated_ms": last_updated,
+                "parser_version": _OPENCODE_PARSER_VERSION,
+                "size": source.size_bytes,
+                "mtime_ns": source.mtime_ns,
+                "done": True,
+            }
         session_ids = sorted({row["session_id"] for row in messages})
         placeholders = ",".join("?" for _ in session_ids)
         sessions = conn.execute(
@@ -316,8 +433,31 @@ def collect_opencode_source(source: Source, state: dict[str, Any] | None) -> tup
                 WHERE s.id IN ({placeholders})""",
             session_ids,
         ).fetchall()
+        part_rows: list[sqlite3.Row] = []
+        if has_session_part:
+            assistant_ids = [row["id"] for row in messages if row["type"] == "assistant"]
+            for start in range(0, len(assistant_ids), _OPENCODE_PART_CHUNK):
+                chunk = assistant_ids[start:start + _OPENCODE_PART_CHUNK]
+                placeholders = ",".join("?" for _ in chunk)
+                part_rows.extend(conn.execute(
+                    f"""SELECT message_id, ordinal, type, call_id, time_updated, data
+                        FROM session_part WHERE message_id IN ({placeholders})
+                        ORDER BY message_id, ordinal""",
+                    chunk,
+                ).fetchall())
     finally:
         conn.close()
+
+    parts_by_message: dict[str, list[dict[str, Any]]] = {}
+    for part in part_rows:
+        try:
+            block = json.loads(part["data"])
+        except (TypeError, ValueError):
+            block = None
+        if not isinstance(block, dict):
+            block = None
+        entry = {"block": block, "call_id": part["call_id"], "time_updated": part["time_updated"]}
+        parts_by_message.setdefault(part["message_id"], []).append(entry)
 
     # Reuse ParsedBatch for canonical structures.
     from .parsers import ParsedBatch
@@ -353,6 +493,7 @@ def collect_opencode_source(source: Source, state: dict[str, Any] | None) -> tup
                 "cost": row["cost"],
                 "version": row["version"],
                 "directory": cwd,
+                "parent_id": row["parent_id"],
             },
         )
 
@@ -393,72 +534,26 @@ def collect_opencode_source(source: Source, state: dict[str, Any] | None) -> tup
                     sequence=int(row["seq"] or 0) * 1000,
                 )
         elif msg_type == "assistant":
-            content = data.get("content") or []
-            text = ""
-            if isinstance(content, list):
-                for block_index, block in enumerate(content):
-                    if not isinstance(block, dict):
-                        continue
-                    block_type = str(block.get("type") or "")
-                    if block_type == "text":
-                        block_text = block.get("text") or ""
-                        if block_text:
-                            text = (text + "\n\n" + block_text).strip()
-                    elif block_type == "tool":
-                        call_id = block.get("id") or f"{message_id}:tool:{block_index}"
-                        tool_state = _as_dict(block.get("state"))
-                        status = tool_state.get("status") or ("completed" if tool_state.get("completed") else "requested")
-                        batch.event(
-                            session_id, "tool_call",
-                            source_event_id=f"{message_id}:call:{block_index}",
-                            timestamp=timestamp,
-                            content="",
-                            tool_name=block.get("name") or "unknown",
-                            tool_call_id=call_id,
-                            tool_status=status,
-                            tool_input=tool_state.get("input"),
-                            model=model,
-                            raw=block,
-                            sequence=int(row["seq"] or 0) * 1000 + block_index + 1,
-                        )
-                        output_blocks = tool_state.get("content")
-                        if output_blocks is None:
-                            output_blocks = tool_state.get("output")
-                        output_text = ""
-                        if isinstance(output_blocks, str):
-                            output_text = output_blocks
-                        elif isinstance(output_blocks, list):
-                            from .utils import text_from_blocks
-                            output_text = text_from_blocks(output_blocks)
-                        elif output_blocks is not None:
-                            output_text = safe_json(output_blocks) or str(output_blocks)
-                        if output_text or status in {"completed", "error", "failed"}:
-                            batch.event(
-                                session_id, "tool_result",
-                                source_event_id=f"{message_id}:result:{block_index}",
-                                timestamp=block.get("time", {}).get("completed") if isinstance(block.get("time"), dict) else timestamp,
-                                content=output_text or "",
-                                tool_name=block.get("name") or "unknown",
-                                tool_call_id=call_id,
-                                tool_status="error" if status in {"error", "failed"} else "success",
-                                metadata={"json": tool_state.get("metadata")},
-                                raw=block,
-                                sequence=int(row["seq"] or 0) * 1000 + block_index + 2,
-                            )
-            if text:
-                batch.event(
-                    session_id, "assistant_message",
-                    source_event_id=f"{message_id}:text",
-                    timestamp=timestamp,
-                    content=text,
-                    model=model,
-                    tokens_input=data.get("tokens", {}).get("input") if isinstance(data.get("tokens"), dict) else None,
-                    tokens_output=data.get("tokens", {}).get("output") if isinstance(data.get("tokens"), dict) else None,
-                    metadata={"agent": data.get("agent")},
-                    raw=data,
-                    sequence=int(row["seq"] or 0) * 1000 + 900,
+            content = data.get("content") if isinstance(data.get("content"), list) else []
+            if content:
+                _emit_opencode_assistant_blocks(
+                    batch, session_id, message_id, int(row["seq"] or 0), timestamp, model, data, content
                 )
+            else:
+                parts = parts_by_message.get(message_id) or []
+                if parts:
+                    blocks = [entry["block"] for entry in parts]
+                    fallbacks = {
+                        index: entry["call_id"] for index, entry in enumerate(parts) if entry["call_id"]
+                    }
+                    _emit_opencode_assistant_blocks(
+                        batch, session_id, message_id, int(row["seq"] or 0), timestamp, model, data,
+                        blocks, fallbacks,
+                    )
         next_updated = max(next_updated, int(row["time_updated"] or 0))
+
+    for part in part_rows:
+        next_updated = max(next_updated, int(part["time_updated"] or 0))
 
     result = batch.finalize()
     for session in result["sessions"]:
@@ -467,7 +562,13 @@ def collect_opencode_source(source: Source, state: dict[str, Any] | None) -> tup
             session["title"] = _derive_title_from_events(
                 result["events"], session["external_id"], "OpenCode", session.get("project")
             )
-    next_cursor = {"updated_ms": next_updated, "size": source.size_bytes, "mtime_ns": source.mtime_ns, "done": True}
+    next_cursor = {
+        "updated_ms": next_updated,
+        "parser_version": _OPENCODE_PARSER_VERSION,
+        "size": source.size_bytes,
+        "mtime_ns": source.mtime_ns,
+        "done": True,
+    }
     return result, next_cursor
 
 

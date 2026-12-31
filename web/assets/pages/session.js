@@ -75,9 +75,10 @@ function draw(data, query, id, signal) {
   const defaultSelection = isDefaultSelection(query.types);
 
   const meta = session.metadata || {};
+  const parentSession = data.parent_session || null;
   const header = '<div class="detail-head"><a class="back-link" href="' + hrefFor('sessions', { agent: session.agent_key }) + '">' + icon('arrow-left') + '<span>返回会话列表</span></a>' +
     '<div class="detail-title-row">' + agentGlyph(agent) +
-    '<div class="detail-title-main"><h1>' + esc(session.title || '未命名会话') + '</h1><div class="detail-meta"><span>' + esc(session.agent_name) + '</span><span class="sep"></span>' + hostBadge(session.host_key) + '<span class="sep"></span><span>' + esc(session.project || '未标注项目') + '</span><span class="sep"></span><span>' + fmtFull(session.started_at) + '</span><span class="sep"></span><span>' + fmtDuration(session.started_at, session.ended_at) + '</span>' + (session.model ? '<span class="sep"></span><span class="mono">' + esc(session.model) + '</span>' : '') + '</div></div>' +
+    '<div class="detail-title-main"><h1>' + esc(session.title || '未命名会话') + '</h1><div class="detail-meta"><span>' + esc(session.agent_name) + '</span><span class="sep"></span>' + hostBadge(session.host_key) + (meta.parent_id ? '<span class="sep"></span><span class="badge amber">子代理</span>' : '') + '<span class="sep"></span><span>' + esc(session.project || '未标注项目') + '</span><span class="sep"></span><span>' + fmtFull(session.started_at) + '</span><span class="sep"></span><span>' + fmtDuration(session.started_at, session.ended_at) + '</span>' + (session.model ? '<span class="sep"></span><span class="mono">' + esc(session.model) + '</span>' : '') + '</div></div>' +
     '<div class="detail-actions"><button class="btn btn-ghost btn-sm" data-copy-link title="复制当前链接">' + icon('copy') + '<span>复制链接</span></button><button class="btn btn-primary btn-sm" data-export-session="' + session.id + '" data-export-title="' + attr(session.title || '') + '">' + icon('download') + '<span>导出本会话</span></button></div></div></div>';
 
   const summary = '<div class="summary-strip">' +
@@ -131,6 +132,9 @@ function draw(data, query, id, signal) {
     metaItem('消息 / 事件', num(totalMessages) + ' / ' + num(totalEvents)) +
     metaItem('Token 输入 / 输出', num(session.tokens_input) + ' / ' + num(session.tokens_output)) +
     metaItem('外部会话 ID', session.external_id, true) +
+    (meta.parent_id ? '<div class="meta-item"><span class="meta-key">父会话</span><span class="meta-value mono">' +
+      (parentSession ? '<a href="#/sessions/' + parentSession.id + '">' + esc(parentSession.title || parentSession.external_id) + '</a>' : esc('未同步 · ' + meta.parent_id)) +
+      '</span></div>' : '') +
     metaItem('源文件', session.source_path || '—', true) +
     metaItem('工作目录', session.cwd || '—', true) +
     (meta.agent_preset ? metaItem('Agent 预设', meta.agent_preset) : '') +

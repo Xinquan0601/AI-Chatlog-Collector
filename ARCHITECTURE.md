@@ -343,12 +343,18 @@ queued / running ──> interrupted（服务重启时回收）
 
 **OpenCode**
 
-- 只读打开 `opencode.db`。
-- 查询 `session_v2 + session_message + project`。
-- 用户消息取 `data.text`；assistant content blocks：
+- 只读打开 `opencode.db`，在单个读事务内查询 `session_v2 + session_message + project + session_part`。
+- 用户消息取 `data.text`；assistant 内容块有两种存放格式：
+  - 旧格式内联在 `session_message.data.content`；
+  - 新格式 `content` 为空数组，内容按 `ordinal` 存在 `session_part`（`text` / `tool` / `reasoning`）。
+- 事件映射（两种格式一致）：
   - `text` → assistant_message；
-  - `tool` → tool_call + 可选 tool_result（来自 state.content / output）。
-- 增量条件为 `session_message.time_updated > cursor.updated_ms`。
+  - `tool` → tool_call + 可选 tool_result（来自 state.content / output）；
+  - `reasoning` 及其他类型忽略；
+  - 若同一条消息内联 `content` 非空则优先使用，避免与 `session_part` 重复。
+- 增量条件覆盖两处更新时间：`session_message.time_updated > cursor.updated_ms` 或该消息存在 `session_part.time_updated > cursor.updated_ms`。
+- 游标带 `parser_version`；版本升级时自动触发一次全量重扫回填历史消息，靠事件 fingerprint 保证幂等。
+- 子代理会话作为独立会话采集，`session_v2.parent_id` 写入会话 `metadata.parent_id`。
 - 连接使用 `mode=ro`，不写数据库。
 
 **DeepSeek Harness**

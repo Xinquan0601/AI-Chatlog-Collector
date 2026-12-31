@@ -1343,13 +1343,35 @@ class RequestHandler(BaseHTTPRequestHandler):
                GROUP BY tool_name ORDER BY calls DESC""",
             (session_id,),
         ).fetchall()]
-        session["metadata"] = json_loads(session.get("metadata_json"), {})
+        metadata = json_loads(session.get("metadata_json"), {})
+        session["metadata"] = metadata
         session.pop("metadata_json", None)
+        parent_session = None
+        parent_external_id = str(metadata.get("parent_id") or "").strip()
+        if parent_external_id:
+            parent_sql = """SELECT id, external_id, title FROM sessions
+                            WHERE agent_key = ? AND external_id = ?"""
+            parent_params: list[Any] = [session["agent_key"], parent_external_id]
+            if session.get("source_path"):
+                parent_sql += " AND source_path = ?"
+                parent_params.append(session["source_path"])
+            elif session.get("host_key"):
+                parent_sql += " AND host_key = ?"
+                parent_params.append(session["host_key"])
+            parent_sql += " ORDER BY COALESCE(updated_at, created_at) DESC LIMIT 1"
+            parent_row = conn.execute(parent_sql, parent_params).fetchone()
+            if parent_row:
+                parent_session = {
+                    "id": parent_row["id"],
+                    "external_id": parent_row["external_id"],
+                    "title": parent_row["title"],
+                }
         self._send_json({
             "session": session,
             "events": event_data,
             "type_counts": counts,
             "tools": tools,
+            "parent_session": parent_session,
         })
 
     def _event_detail(self, conn: sqlite3.Connection, event_id: int) -> None:
