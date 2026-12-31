@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import csv
 import io
+import http.client
 import json
 import os
 import sqlite3
@@ -17,7 +18,7 @@ from pathlib import Path
 from urllib.parse import quote
 
 from chatvault import ssh_sync
-from chatvault.constants import AGENT_DEFINITIONS, API_REVISION
+from chatvault.constants import AGENT_DEFINITIONS, API_REVISION, MAX_BODY_BYTES
 from chatvault.db import connection, init_db
 from chatvault.ingestion import import_batch
 from chatvault.jobs import get_job_manager
@@ -718,6 +719,150 @@ class ParentSessionHTTPTests(unittest.TestCase):
         status, parent_detail = self._call(opener, f"/api/sessions/{by_ext['ses_parent']['id']}")
         self.assertEqual(status, 200)
         self.assertIsNone(parent_detail["data"]["parent_session"])
+
+
+class HttpKeepAliveTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.temp = tempfile.TemporaryDirectory()
+        cls.db_path = Path(cls.temp.name) / "keepalive.db"
+        os.environ["AGENTTRAIL_ADMIN_PASSWORD"] = "test-admin-123"
+        init_db(cls.db_path)
+        cls.server, cls.info = create_server("127.0.0.1", 0, db_path=cls.db_path, disable_scheduler=True)
+        cls.port = cls.info["port"]
+        cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
+        cls.thread.start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.server_close()
+        cls.thread.join(timeout=5)
+        cls.temp.cleanup()
+        os.environ.pop("AGENTTRAIL_ADMIN_PASSWORD", None)
+
+    def _json(self, response):
+        self.assertIn("application/json", response.getheader("Content-Type") or "")
+        return json.loads(response.read())
+
+    def _login(self, conn):
+        body = json.dumps({"username": "admin", "password": "test-admin-123"}).encode()
+        conn.request("POST", "/api/auth/login", body=body, headers={
+            "Content-Type": "application/json", "X-AgentTrail-Request": "1",
+        })
+        response = conn.getresponse()
+        payload = self._json(response)
+        self.assertEqual(response.status, 200)
+        cookie = (response.getheader("Set-Cookie") or "").split(";", 1)[0]
+        self.assertTrue(cookie)
+        return cookie, payload
+
+    def test_keepalive_survives_unread_post_bodies(self):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=15)
+        try:
+            cookie, _ = self._login(conn)
+            # Login response body was consumed; next request on the same socket works.
+            conn.request("GET", "/api/health")
+            response = conn.getresponse()
+            self.assertEqual(response.status, 200)
+            self._json(response)
+
+            base_headers = {
+                "Content-Type": "application/json",
+                "Cookie": cookie,
+                "X-AgentTrail-Request": "1",
+            }
+            # Auth/route failures happen before any handler reads the JSON body.
+            for path, expected in (("/api/agents/not-an-agent/sync", 404), ("/api/hosts/missing/sync", 404)):
+                conn.request("POST", path, body=b"{}", headers=base_headers)
+                response = conn.getresponse()
+                payload = self._json(response)
+                self.assertEqual(response.status, expected)
+                self.assertFalse(payload["ok"])
+                conn.request("GET", "/api/health")
+                follow = conn.getresponse()
+                self.assertEqual(follow.status, 200)
+                self.assertEqual(self._json(follow)["data"]["status"], "ok")
+
+            # 415 for non-JSON body must also leave the connection aligned.
+            bad_type_headers = dict(base_headers)
+            bad_type_headers["Content-Type"] = "text/plain"
+            conn.request("POST", "/api/hosts", body=b"{}", headers=bad_type_headers)
+            response = conn.getresponse()
+            payload = self._json(response)
+            self.assertEqual(response.status, 415)
+            self.assertEqual(payload["error"]["code"], "unsupported_media_type")
+            conn.request("GET", "/api/health")
+            follow = conn.getresponse()
+            self.assertEqual(follow.status, 200)
+            self.assertEqual(self._json(follow)["data"]["status"], "ok")
+        finally:
+            conn.close()
+
+    def test_oversized_body_and_unsupported_methods_return_json(self):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=15)
+        try:
+            conn.putrequest("POST", "/api/agents/opencode/sync")
+            conn.putheader("Content-Type", "application/json")
+            conn.putheader("Content-Length", str(MAX_BODY_BYTES + 1))
+            conn.endheaders()
+            response = conn.getresponse()
+            payload = self._json(response)
+            self.assertEqual(response.status, 413)
+            self.assertEqual(payload["error"]["code"], "too_large")
+        finally:
+            conn.close()
+
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=15)
+        try:
+            conn.request("PUT", "/api/health", body=b"{}", headers={"Content-Type": "application/json"})
+            response = conn.getresponse()
+            payload = self._json(response)
+            self.assertEqual(response.status, 405)
+            self.assertEqual(payload["error"]["code"], "method_not_allowed")
+        finally:
+            conn.close()
+
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=15)
+        try:
+            conn.request("TRACE", "/api/health")
+            response = conn.getresponse()
+            payload = self._json(response)
+            self.assertEqual(response.status, 501)
+            self.assertEqual(payload["error"]["code"], "http_501")
+        finally:
+            conn.close()
+
+    def test_agents_active_job_returns_latest_job(self):
+        with connection(self.db_path) as conn:
+            now = "2026-12-31T10:00:00Z"
+            conn.execute("DELETE FROM jobs")
+            conn.execute(
+                "INSERT INTO jobs(agent_key, trigger, status, progress, message, queued_at, created_at)"
+                " VALUES ('opencode', 'manual', 'queued', 11, 'old', ?, ?)", (now, now),
+            )
+            conn.execute(
+                "INSERT INTO jobs(agent_key, trigger, status, progress, message, queued_at, created_at)"
+                " VALUES ('opencode', 'manual', 'queued', 77, 'newest', ?, ?)", (now, now),
+            )
+            conn.commit()
+        try:
+            conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=15)
+            try:
+                cookie, _ = self._login(conn)
+                conn.request("GET", "/api/agents", headers={"Cookie": cookie})
+                response = conn.getresponse()
+                payload = self._json(response)
+                self.assertEqual(response.status, 200)
+                agent = next(item for item in payload["data"]["items"] if item["key"] == "opencode")
+                self.assertEqual(agent["active_job"]["progress"], 77)
+                self.assertEqual(agent["active_job"]["message"], "newest")
+            finally:
+                conn.close()
+        finally:
+            with connection(self.db_path) as conn:
+                conn.execute("DELETE FROM jobs")
+                conn.commit()
 
 
 if __name__ == "__main__":

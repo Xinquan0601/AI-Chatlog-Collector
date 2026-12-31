@@ -12,9 +12,10 @@ export async function render(params, token, signal) {
     page: params.get('page') || '1'
   };
   try {
+    if (state.taskTimer) { clearInterval(state.taskTimer); state.taskTimer = null; }
     const data = await load(query);
     if (!isCurrent(token)) return;
-    draw(data, query, signal);
+    draw(data, query, token, signal);
   } catch (error) {
     if (!isCurrent(token)) return;
     setView('<div class="page"><div class="panel"><div class="panel-body">' + emptyState('任务加载失败', error.message, 'alert-circle') + '<div style="text-align:center"><button class="btn btn-secondary btn-sm" data-action="reload-page">重新加载</button></div></div></div></div>');
@@ -30,16 +31,8 @@ async function load(query) {
   }).toString());
 }
 
-function draw(data, query, signal) {
-  const items = data.items || [];
-  const counts = data.counts || {};
-  const active = Number(data.active || 0);
-  const total = Number(data.total || 0);
-  const filters = '<form id="task-filter-form" class="filter-bar"><div class="filter-field"><span class="filter-label">STATUS</span><select class="select" id="task-status"><option value="all">全部状态</option><option value="queued"' + (query.status === 'queued' ? ' selected' : '') + '>排队中</option><option value="running"' + (query.status === 'running' ? ' selected' : '') + '>采集中</option><option value="success"' + (query.status === 'success' ? ' selected' : '') + '>已完成</option><option value="partial"' + (query.status === 'partial' ? ' selected' : '') + '>部分完成</option><option value="failed"' + (query.status === 'failed' ? ' selected' : '') + '>失败</option></select></div>' +
-    '<div class="filter-field"><span class="filter-label">AGENT</span><select class="select" id="task-agent">' + agentOptions(query.agent) + '</select></div>' +
-    '<div class="filter-actions"><button class="btn btn-primary btn-sm" type="submit">' + icon('filter') + '<span>应用</span></button></div></form>';
-
-  const rows = items.length ? items.map(function (job) {
+function taskRowsHtml(items) {
+  return items.length ? items.map(function (job) {
     const agent = { key: job.agent_key, name: job.agent_name, color: job.agent_color };
     const isActive = job.status === 'running' || job.status === 'queued';
     return '<tr><td><span class="mono dim">#' + job.id + '</span></td>' +
@@ -51,20 +44,32 @@ function draw(data, query, signal) {
       '<td><div class="cell-main">' + fmtDate(job.started_at || job.queued_at) + '</div><div class="cell-sub">' + fmtDuration(job.started_at, job.finished_at) + '</div></td>' +
       '<td class="cell-actions"><button class="btn btn-ghost btn-xs" data-task-detail="' + job.id + '">详情</button>' + (isAdmin() && ['failed', 'partial', 'success'].includes(job.status) ? '<button class="btn btn-ghost btn-xs" data-task-retry="' + job.id + '">重试</button>' : '') + '</td></tr>';
   }).join('') : '<tr><td colspan="8" class="table-empty">暂无任务记录</td></tr>';
+}
 
-  const summary = '<div class="task-summary">' +
-    '<div class="task-stat"><span>运行中</span><b class="text-accent">' + num(active) + '</b><small class="dim">QUEUED + RUNNING</small></div>' +
+function taskSummaryHtml(data) {
+  const counts = data.counts || {};
+  const active = Number(data.active || 0);
+  const total = Number(data.total || 0);
+  return '<div class="task-stat"><span>运行中</span><b class="text-accent">' + num(active) + '</b><small class="dim">QUEUED + RUNNING</small></div>' +
     '<div class="task-stat"><span>成功 / 部分完成</span><b>' + num(Number(counts.success || 0) + Number(counts.partial || 0)) + '</b><small class="dim">COMPLETED</small></div>' +
     '<div class="task-stat"><span>失败</span><b class="' + (counts.failed ? 'text-danger' : '') + '">' + num(counts.failed || 0) + '</b><small class="dim">FAILED</small></div>' +
-    '<div class="task-stat"><span>任务总数</span><b>' + num(total) + '</b><small class="dim">ALL RUNS</small></div></div>';
+    '<div class="task-stat"><span>任务总数</span><b>' + num(total) + '</b><small class="dim">ALL RUNS</small></div>';
+}
 
+function draw(data, query, token, signal) {
+  const items = data.items || [];
+  const filters = '<form id="task-filter-form" class="filter-bar"><div class="filter-field"><span class="filter-label">STATUS</span><select class="select" id="task-status"><option value="all"' + (query.status === 'all' ? ' selected' : '') + '>全部状态</option><option value="queued"' + (query.status === 'queued' ? ' selected' : '') + '>排队中</option><option value="running"' + (query.status === 'running' ? ' selected' : '') + '>采集中</option><option value="success"' + (query.status === 'success' ? ' selected' : '') + '>已完成</option><option value="partial"' + (query.status === 'partial' ? ' selected' : '') + '>部分完成</option><option value="failed"' + (query.status === 'failed' ? ' selected' : '') + '>失败</option></select></div>' +
+    '<div class="filter-field"><span class="filter-label">AGENT</span><select class="select" id="task-agent">' + agentOptions(query.agent) + '</select></div>' +
+    '<div class="filter-actions"><button class="btn btn-primary btn-sm" type="submit">' + icon('filter') + '<span>应用</span></button></div></form>';
+
+  const rows = taskRowsHtml(items);
   const header = pageHead({
     title: '采集任务',
     actions: pageRefresh()
   });
 
-  const html = '<div class="page">' + header + summary + filters +
-    '<section class="panel"><div class="table-wrap"><table class="data-table tasks-table"><thead><tr><th>ID</th><th>Agent</th><th>状态</th><th class="col-trigger">触发</th><th class="col-progress">进度</th><th>消息 / 异常</th><th>开始</th><th></th></tr></thead><tbody>' + rows + '</tbody></table></div></section>' +
+  const html = '<div class="page" data-tasks-page>' + header + '<div class="task-summary" data-task-summary>' + taskSummaryHtml(data) + '</div>' + filters +
+    '<section class="panel"><div class="table-wrap"><table class="data-table tasks-table"><thead><tr><th>ID</th><th>Agent</th><th>状态</th><th class="col-trigger">触发</th><th class="col-progress">进度</th><th>消息 / 异常</th><th>开始</th><th></th></tr></thead><tbody data-task-body>' + rows + '</tbody></table></div></section>' +
     pagination(data, 'tasks', query) + '</div>';
 
   setView(html, function (root, sig) {
@@ -77,44 +82,70 @@ function draw(data, query, signal) {
 
     root.addEventListener('click', function (event) {
       const detail = event.target.closest('[data-task-detail]');
-      if (detail) { event.preventDefault(); openTask(detail.dataset.taskDetail); return; }
+      if (detail) { event.preventDefault(); openTask(detail.dataset.taskDetail, token, signal); return; }
       const retry = event.target.closest('[data-task-retry]');
       if (retry) {
         event.preventDefault();
-        retryTask(retry.dataset.taskRetry, retry);
+        retryTask(retry.dataset.taskRetry, retry, function () { refreshTasks(query, token, signal); });
       }
     }, { signal: sig });
   });
 
-  if (active > 0) {
-    if (state.taskTimer) clearInterval(state.taskTimer);
-    state.taskTimer = setInterval(async function () {
-      if (!isCurrent(state.renderToken)) return;
-      try {
-        const fresh = await load(query);
-        if (!isCurrent(state.renderToken)) return;
-        draw(fresh, query, signal);
-      } catch (error) { /* keep last state */ }
-    }, 5000);
+  ensureTaskPolling(Number(data.active || 0), query, token, signal);
+}
+
+function ensureTaskPolling(active, query, token, signal) {
+  if (Number(active) > 0) {
+    if (!state.taskTimer) {
+      state.taskTimer = setInterval(function () { refreshTasks(query, token, signal); }, 5000);
+    }
   } else if (state.taskTimer) {
     clearInterval(state.taskTimer);
     state.taskTimer = null;
   }
 }
 
-async function retryTask(id, button) {
-  button.disabled = true;
+function patchTasksDom(data) {
+  const root = document.querySelector('[data-tasks-page]');
+  if (!root) return;
+  const tbody = root.querySelector('[data-task-body]');
+  if (tbody) {
+    const html = taskRowsHtml(data.items || []);
+    if (tbody.innerHTML !== html) tbody.innerHTML = html;
+  }
+  const summary = root.querySelector('[data-task-summary]');
+  if (summary) {
+    const html = taskSummaryHtml(data);
+    if (summary.innerHTML !== html) summary.innerHTML = html;
+  }
+}
+
+async function refreshTasks(query, token, signal) {
+  if (!isCurrent(token)) {
+    if (state.taskTimer) { clearInterval(state.taskTimer); state.taskTimer = null; }
+    return;
+  }
+  try {
+    const fresh = await load(query);
+    if (!isCurrent(token)) return;
+    patchTasksDom(fresh);
+    ensureTaskPolling(Number(fresh.active || 0), query, token, signal);
+  } catch (error) { /* keep last state */ }
+}
+
+async function retryTask(id, button, onDone) {
+  if (button) button.disabled = true;
   try {
     const result = await api.post('/api/tasks/' + id + '/retry', {});
     showToast('已创建重试任务 #' + result.job_id, 'success');
-    navigate('tasks', {}, true);
+    if (onDone) onDone(result);
   } catch (error) {
-    button.disabled = false;
+    if (button && document.body.contains(button)) button.disabled = false;
     showToast(error.message, 'error', '重试失败');
   }
 }
 
-async function openTask(id) {
+async function openTask(id, token, signal) {
   try {
     const data = await api.get('/api/tasks/' + id);
     const job = data.item;
@@ -130,7 +161,10 @@ async function openTask(id) {
       footer: '<button class="btn btn-ghost" type="button" data-modal-close>关闭</button>' + (isAdmin() && ['failed', 'partial', 'success'].includes(job.status) ? '<button class="btn btn-primary" type="button" data-modal-retry>重试此任务</button>' : ''),
       onMount: function (element, close) {
         const retry = element.querySelector('[data-modal-retry]');
-        if (retry) retry.addEventListener('click', function () { close(); navigate('tasks', {}, true); retryTask(job.id, retry); });
+        if (retry) retry.addEventListener('click', function () {
+          close();
+          retryTask(job.id, retry, function () { if (isCurrent(token)) navigate('tasks', {}, true); });
+        });
       }
     });
   } catch (error) {

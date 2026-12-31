@@ -421,19 +421,34 @@ class RequestHandler(BaseHTTPRequestHandler):
     def db_path(self) -> str | Path | None:
         return getattr(self.server, "db_path", None)
 
-    def _json_body(self) -> dict[str, Any]:
+    def _read_request_body(self) -> None:
+        self._raw_body = b""
+        if (self.headers.get("Transfer-Encoding") or "").strip():
+            self.close_connection = True
+            raise APIError(400, "bad_request", "不支持 Transfer-Encoding 请求体")
         length_header = self.headers.get("Content-Length")
+        if length_header is None:
+            return
         try:
-            length = int(length_header or 0)
+            length = int(length_header)
         except ValueError:
+            self.close_connection = True
+            raise APIError(400, "bad_request", "Content-Length 无效")
+        if length < 0:
+            self.close_connection = True
             raise APIError(400, "bad_request", "Content-Length 无效")
         if length > MAX_BODY_BYTES:
+            self.close_connection = True
             raise APIError(413, "too_large", "请求体过大")
-        if length == 0:
+        if length:
+            self._raw_body = self.rfile.read(length)
+
+    def _json_body(self) -> dict[str, Any]:
+        raw = getattr(self, "_raw_body", b"")
+        if not raw:
             return {}
         if "application/json" not in (self.headers.get("Content-Type") or ""):
             raise APIError(415, "unsupported_media_type", "请求体必须是 application/json")
-        raw = self.rfile.read(length)
         try:
             data = json.loads(raw.decode("utf-8"))
         except (UnicodeDecodeError, ValueError):
@@ -487,13 +502,29 @@ class RequestHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        if self.close_connection:
+            self.send_header("Connection", "close")
         for key, value in SECURITY_HEADERS.items():
             self.send_header(key, value)
-        for key, value in self._extra_headers:
+        for key, value in getattr(self, "_extra_headers", []):
             self.send_header(key, value)
         self.end_headers()
-        if self.command != "HEAD":
+        if getattr(self, "command", "") != "HEAD":
             self.wfile.write(body)
+
+    def send_error(self, code: int, message: str | None = None, explain: str | None = None) -> None:
+        try:
+            self._extra_headers = getattr(self, "_extra_headers", [])
+            self.close_connection = True
+            detail = message or "请求无法处理"
+            self._error(code, f"http_{code}", f"HTTP {code}: {detail}")
+        except Exception:
+            try:
+                self.send_response(code)
+                self.send_header("Connection", "close")
+                self.end_headers()
+            except Exception:
+                pass
 
     def _error(self, status: int, code: str, message: str) -> None:
         self._send_json({"code": code, "message": message}, status, ok=False)
@@ -556,13 +587,28 @@ class RequestHandler(BaseHTTPRequestHandler):
     def do_DELETE(self) -> None:
         self._dispatch("DELETE")
 
+    def do_PUT(self) -> None:
+        self._dispatch("PUT")
+
+    def do_OPTIONS(self) -> None:
+        self._dispatch("OPTIONS")
+
     def _dispatch(self, method: str) -> None:
         self.user: dict[str, Any] | None = None
         self._extra_headers: list[tuple[str, str]] = []
+        self._raw_body = b""
         parsed = urlsplit(self.path)
         path = unquote(parsed.path)
         try:
+            # Drain the request body before any handler, auth, CSRF or routing
+            # check can return early.  Leaving Content-Length bytes unread on an
+            # HTTP/1.1 keep-alive connection makes the next request line start
+            # with the stale payload (e.g. "{}GET ..."), which the stdlib turns
+            # into an HTML 501 "Unsupported method".
+            self._read_request_body()
             if path.startswith("/api/"):
+                if method not in {"GET", "POST", "PATCH", "DELETE"}:
+                    raise APIError(405, "method_not_allowed", "Method not allowed")
                 if method != "GET":
                     self._check_request_forgery()
                 with connection(self.db_path) as conn:
@@ -709,7 +755,7 @@ class RequestHandler(BaseHTTPRequestHandler):
             agents = list_agents_with_stats(conn)
             active_jobs = {
                 row["agent_key"]: dict(row) for row in conn.execute(
-                    "SELECT * FROM jobs WHERE status IN ('queued','running') ORDER BY id DESC"
+                    "SELECT * FROM jobs WHERE status IN ('queued','running') ORDER BY id"
                 )
             }
             for agent in agents:

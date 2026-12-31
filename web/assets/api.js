@@ -7,15 +7,33 @@ export class ApiError extends Error {
   }
 }
 
-async function parseResponse(response) {
+function buildHttpError(response, payload, textPreview, path) {
+  const err = payload && payload.error ? payload.error : {};
+  let message = err.message;
+  if (!message) {
+    if (response.status === 501) {
+      message = '请求未被服务端接受（HTTP 501）。请确认 AgentTrail 服务已重启更新，且访问地址直连的是 AgentTrail 端口。';
+    } else {
+      message = '请求失败（' + response.status + '）';
+    }
+  }
+  if (!payload && textPreview) {
+    console.warn('[AgentTrail] HTTP ' + response.status + ' ' + (path || '') + ' 返回了非 JSON 响应：', textPreview);
+  }
+  return new ApiError(response.status, err.code || 'http_' + response.status, message);
+}
+
+async function parseResponse(response, path) {
   const contentType = response.headers.get('Content-Type') || '';
   let payload = null;
+  let textPreview = '';
   if (contentType.includes('application/json')) {
     try { payload = await response.json(); } catch (error) { payload = null; }
+  } else if (!response.ok) {
+    try { textPreview = (await response.text()).replace(/\s+/g, ' ').trim().slice(0, 200); } catch (error) { textPreview = ''; }
   }
   if (!response.ok) {
-    const err = payload && payload.error ? payload.error : {};
-    throw new ApiError(response.status, err.code || 'http_' + response.status, err.message || ('请求失败（' + response.status + '）'));
+    throw buildHttpError(response, payload, textPreview, path);
   }
   return payload ? payload.data : null;
 }
@@ -41,16 +59,18 @@ export async function request(path, options) {
     throw new ApiError(0, 'network_error', '无法连接到本地服务，请确认服务仍在运行');
   }
   let payload = null;
+  let textPreview = '';
   const contentType = response.headers.get('Content-Type') || '';
   if (contentType.includes('application/json')) {
     try { payload = await response.json(); } catch (error) { payload = null; }
+  } else if (!response.ok) {
+    try { textPreview = (await response.text()).replace(/\s+/g, ' ').trim().slice(0, 200); } catch (error) { textPreview = ''; }
   }
   if (response.status === 401 && !opts.silent) {
     window.dispatchEvent(new CustomEvent('agenttrail:auth-expired'));
   }
   if (!response.ok) {
-    const err = payload && payload.error ? payload.error : {};
-    throw new ApiError(response.status, err.code || 'http_' + response.status, err.message || ('请求失败（' + response.status + '）'));
+    throw buildHttpError(response, payload, textPreview, path);
   }
   return payload ? payload.data : null;
 }

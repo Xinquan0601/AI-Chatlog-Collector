@@ -387,6 +387,38 @@ class RemoteSyncTests(SshSyncTestCase):
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM events").fetchone()[0], 58)
             self.assertEqual(get_remote_host_row(conn, "spoke")["cursor_json"], cursor_before)
 
+    def test_multi_page_progress_moves_beyond_nine_pages(self):
+        sessions = []
+        events = []
+        for index in range(12):
+            sid = f"codex-p{index:02d}"
+            ts = f"2026-11-03T03:00:{index:02d}Z"
+            sessions.append({"external_id": sid, "title": f"Page {index}", "started_at": ts})
+            events.append({
+                "session_external_id": sid, "type": "user_message", "source_event_id": f"p-{index}",
+                "sequence": 1, "timestamp": ts, "content": f"page message {index}",
+            })
+        self.import_spoke("codex", sessions, events)
+        insert_host(self.hub_db, remote_db_path=str(self.spoke_db))
+        old_page_size = ssh_sync.PAGE_SIZE
+        ssh_sync.PAGE_SIZE = 1
+        try:
+            progress_calls: list[tuple[int, str]] = []
+            stats = sync_remote_host(
+                "spoke",
+                db_path=self.hub_db,
+                transport_factory=local_factory(self.spoke_db),
+                progress=lambda value, message: progress_calls.append((value, message)),
+            )
+        finally:
+            ssh_sync.PAGE_SIZE = old_page_size
+        self.assertEqual(stats["pages"], 12)
+        values = [value for value, _ in progress_calls]
+        self.assertEqual(values[-1], 100)
+        page_values = [value for value in values if 5 < value < 95]
+        self.assertGreaterEqual(len(set(page_values)), 8)
+        self.assertGreater(page_values[-1], page_values[0])
+
     def test_incremental_new_and_updated_events_and_title(self):
         ts = "2026-11-03T01:00:00Z"
         self.import_spoke(
@@ -646,6 +678,17 @@ class JobManagerHostTests(SshSyncTestCase):
         with connection(self.hub_db) as conn:
             runs = conn.execute("SELECT host_key, trigger FROM remote_sync_runs ORDER BY id").fetchall()
             self.assertEqual([(row["host_key"], row["trigger"]) for row in runs], [("auto", "scheduled")])
+
+
+class PageProgressTests(unittest.TestCase):
+    def test_progress_keeps_moving_past_nine_pages(self):
+        values = [ssh_sync._page_progress(page, True) for page in range(1, 51)]
+        self.assertEqual(values, sorted(values))
+        self.assertLess(values[8], values[18])
+        self.assertLess(values[18], values[29])
+        self.assertTrue(all(6 <= value <= 95 for value in values))
+        self.assertEqual(ssh_sync._page_progress(1, False), 95)
+        self.assertEqual(ssh_sync._page_progress(100, False), 95)
 
 
 if __name__ == "__main__":

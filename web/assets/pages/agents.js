@@ -1,8 +1,39 @@
 import {
-  api, state, isAdmin, isCurrent, setView, skeletonPage, pageHead, pageRefresh, emptyState, icon,
+  api, state, isAdmin, isCurrent, setView, skeletonPage, pageHead, emptyState, icon,
   esc, attr, num, compact, agentGlyph, agentStatus, statusBadge, relTime, fmtDate,
   showToast, showModal, confirmDialog, navigate
 } from '../core.js';
+
+let agentRefreshing = false;
+let agentRefreshQueued = false;
+
+function agentSyncButtonInner(syncing) {
+  return icon(syncing ? 'refresh' : 'zap') + '<span>' + (syncing ? '采集中' : '立即同步') + '</span>';
+}
+
+function agentStatusText(agent) {
+  const status = agentStatus(agent.status);
+  return status.label + ' · ' + (agent.last_success_at ? relTime(agent.last_success_at) : '尚未同步');
+}
+
+function agentSummaryHtml(agents) {
+  const enabled = agents.filter(function (agent) { return agent.enabled; }).length;
+  const totalEvents = agents.reduce(function (sum, agent) { return sum + Number(agent.event_count || 0); }, 0);
+  const totalSessions = agents.reduce(function (sum, agent) { return sum + Number(agent.session_count || 0); }, 0);
+  const errors = agents.reduce(function (sum, agent) { return sum + Number(agent.source_errors || 0); }, 0);
+  return '<span class="summary-item"><span class="status-dot ok"></span><b>' + enabled + '</b> 个已启用</span><span class="summary-sep"></span>' +
+    '<span class="summary-item">' + icon('nodes') + '<b>' + num(agents.length) + '</b> 个适配器</span><span class="summary-sep"></span>' +
+    '<span class="summary-item">' + icon('message') + '<b>' + compact(totalSessions) + '</b> 会话</span><span class="summary-sep"></span>' +
+    '<span class="summary-item">' + icon('layers') + '<b>' + compact(totalEvents) + '</b> 事件</span>' +
+    (errors ? '<span class="summary-sep"></span><span class="summary-item"><span class="status-dot error"></span><b>' + errors + '</b> 个异常源</span>' : '') +
+    '<span class="summary-note">采集采用文件游标 + 事件指纹双重去重 · 支持增量同步</span>';
+}
+
+function agentProgressHtml(job) {
+  const progress = Number(job.progress || 0);
+  return '<div class="task-progress"><div class="progress-line"><i style="width:' + progress + '%"></i></div><span>' + progress + '%</span></div>' +
+    '<div class="cell-sub" data-agent-progress-msg>' + esc(job.message || '') + '</div>';
+}
 
 const FORMATS = {
   codex: 'JSONL · rollout',
@@ -16,6 +47,9 @@ const FORMATS = {
 
 export async function render(params, token, signal) {
   setView(skeletonPage('Agent 接入'));
+  if (state.agentTimer) { clearInterval(state.agentTimer); state.agentTimer = null; }
+  agentRefreshing = false;
+  agentRefreshQueued = false;
   let data;
   try {
     data = await api.get('/api/agents');
@@ -27,36 +61,33 @@ export async function render(params, token, signal) {
   if (!isCurrent(token)) return;
   const agents = data.items || [];
   state.agents = agents;
-  draw(agents, signal);
+  draw(agents, token, signal);
 }
 
-function draw(agents, signal) {
-  const enabled = agents.filter(function (agent) { return agent.enabled; }).length;
-  const totalEvents = agents.reduce(function (sum, agent) { return sum + Number(agent.event_count || 0); }, 0);
-  const totalSessions = agents.reduce(function (sum, agent) { return sum + Number(agent.session_count || 0); }, 0);
-  const errors = agents.reduce(function (sum, agent) { return sum + Number(agent.source_errors || 0); }, 0);
+function draw(agents, token, signal) {
   const admin = isAdmin();
 
-  const summary = '<div class="agent-summary"><span class="summary-item"><span class="status-dot ok"></span><b>' + enabled + '</b> 个已启用</span><span class="summary-sep"></span><span class="summary-item">' + icon('nodes') + '<b>' + num(agents.length) + '</b> 个适配器</span><span class="summary-sep"></span><span class="summary-item">' + icon('message') + '<b>' + compact(totalSessions) + '</b> 会话</span><span class="summary-sep"></span><span class="summary-item">' + icon('layers') + '<b>' + compact(totalEvents) + '</b> 事件</span>' + (errors ? '<span class="summary-sep"></span><span class="summary-item"><span class="status-dot error"></span><b>' + errors + '</b> 个异常源</span>' : '') + '<span class="summary-note">采集采用文件游标 + 事件指纹双重去重 · 支持增量同步</span></div>';
+  const summary = '<div class="agent-summary" data-agent-summary>' + agentSummaryHtml(agents) + '</div>';
 
   const cards = agents.map(function (agent) {
     const status = agentStatus(agent.status);
     const roots = agent.roots || [];
     const activeJob = agent.active_job;
-    const syncing = agent.status === 'syncing' || activeJob;
-    return '<article class="agent-card ' + (agent.enabled ? '' : 'disabled ') + (syncing ? 'syncing' : '') + '" style="--agent-color:' + attr(agent.color) + '">' +
+    const syncing = agent.status === 'syncing' || !!activeJob;
+    return '<article class="agent-card ' + (agent.enabled ? '' : 'disabled ') + (syncing ? 'syncing' : '') + '" data-agent-card="' + attr(agent.key) + '" style="--agent-color:' + attr(agent.color) + '">' +
       '<div class="agent-card-head">' + agentGlyph(agent) +
-      '<div class="agent-card-title"><h3>' + esc(agent.name) + '</h3><p>' + esc(agent.vendor) + ' · ' + esc(FORMATS[agent.key] || 'ADAPTER') + '</p><div class="agent-status-line"><span class="status-dot ' + status.dot + '"></span>' + esc(status.label) + ' · ' + (agent.last_success_at ? relTime(agent.last_success_at) : '尚未同步') + '</div></div>' +
+      '<div class="agent-card-title"><h3>' + esc(agent.name) + '</h3><p>' + esc(agent.vendor) + ' · ' + esc(FORMATS[agent.key] || 'ADAPTER') + '</p><div class="agent-status-line"><span class="status-dot ' + status.dot + '"></span><span data-agent-status>' + esc(agentStatusText(agent)) + '</span></div></div>' +
       (admin ? '<label class="switch" title="' + (agent.enabled ? '停用' : '启用') + '"><input type="checkbox" data-agent-toggle="' + attr(agent.key) + '"' + (agent.enabled ? ' checked' : '') + '><span></span></label>' : '') +
       '</div>' +
       '<p class="agent-card-desc">' + esc(agent.description) + '</p>' +
-      '<div class="agent-meta-grid"><div class="agent-meta-cell"><b>' + compact(agent.session_count || 0) + '</b><span>会话</span></div><div class="agent-meta-cell"><b>' + compact(agent.event_count || 0) + '</b><span>事件</span></div><div class="agent-meta-cell"><b>' + compact(agent.tool_count || 0) + '</b><span>工具调用</span></div></div>' +
+      '<div class="agent-meta-grid"><div class="agent-meta-cell"><b data-agent-count-sessions>' + compact(agent.session_count || 0) + '</b><span>会话</span></div><div class="agent-meta-cell"><b data-agent-count-events>' + compact(agent.event_count || 0) + '</b><span>事件</span></div><div class="agent-meta-cell"><b data-agent-count-tools>' + compact(agent.tool_count || 0) + '</b><span>工具调用</span></div></div>' +
+      '<div data-agent-progress style="margin-top:8px"' + (activeJob ? '' : ' hidden') + '>' + (activeJob ? agentProgressHtml(activeJob) : '') + '</div>' +
       '<div class="agent-roots">' + (roots.length ? roots.slice(0, 3).map(function (root) {
         return '<span class="root-chip" title="' + attr(root) + '">' + icon('folder') + esc(shortPath(root)) + '</span>';
       }).join('') : '<span class="root-chip">' + icon('alert-circle') + '未配置数据源路径</span>') + (roots.length > 3 ? '<span class="root-chip">+' + (roots.length - 3) + '</span>' : '') + '</div>' +
       '<div class="agent-card-foot">' +
-      (admin ? '<button class="btn btn-secondary btn-xs" data-agent-sync="' + attr(agent.key) + '"' + (syncing ? ' disabled' : '') + '>' + icon(syncing ? 'refresh' : 'zap') + '<span>' + (syncing ? '采集中' : '立即同步') + '</span></button><button class="btn btn-ghost btn-xs" data-agent-config="' + attr(agent.key) + '">配置</button>' : '<a class="btn btn-ghost btn-xs" href="#/sessions?agent=' + attr(agent.key) + '">查看会话' + icon('arrow-right') + '</a>') +
-      '<span class="agent-last">' + (agent.last_scan_at ? fmtDate(agent.last_scan_at) : '等待首次同步') + '</span>' +
+      (admin ? '<button class="btn btn-secondary btn-xs" data-agent-sync="' + attr(agent.key) + '" data-agent-sync-btn' + (syncing ? ' disabled' : '') + '>' + agentSyncButtonInner(syncing) + '</button><button class="btn btn-ghost btn-xs" data-agent-config="' + attr(agent.key) + '">配置</button>' : '<a class="btn btn-ghost btn-xs" href="#/sessions?agent=' + attr(agent.key) + '">查看会话' + icon('arrow-right') + '</a>') +
+      '<span class="agent-last" data-agent-last>' + (agent.last_scan_at ? fmtDate(agent.last_scan_at) : '等待首次同步') + '</span>' +
       '</div></article>';
   }).join('');
 
@@ -64,22 +95,28 @@ function draw(agents, signal) {
 
   const header = pageHead({
     title: 'Agent 接入',
-    actions: pageRefresh('刷新状态')
+    actions: '<button class="icon-btn page-refresh" type="button" data-agent-refresh title="刷新状态" aria-label="刷新状态">' + icon('refresh') + '</button>'
   });
 
-  setView('<div class="page">' + header + summary + grid + '</div>', function (root, signal) {
+  setView('<div class="page" data-agents-page>' + header + summary + grid + '</div>', function (root, signal) {
     if (!admin) return;
     root.addEventListener('click', function (event) {
+      const refresh = event.target.closest('[data-agent-refresh]');
+      if (refresh) {
+        event.preventDefault();
+        refreshAgentsStatus(token, signal);
+        return;
+      }
       const sync = event.target.closest('[data-agent-sync]');
       if (sync) {
         event.preventDefault();
-        syncAgent(sync.dataset.agentSync, sync);
+        syncAgent(sync.dataset.agentSync, sync, token, signal);
         return;
       }
       const config = event.target.closest('[data-agent-config]');
       if (config) {
         event.preventDefault();
-        const agent = agents.find(function (item) { return item.key === config.dataset.agentConfig; });
+        const agent = (state.agents || []).find(function (item) { return item.key === config.dataset.agentConfig; });
         if (agent) openConfig(agent);
         return;
       }
@@ -102,6 +139,8 @@ function draw(agents, signal) {
       }
     }, { signal: signal });
   });
+
+  ensureAgentPolling(agents, token, signal);
 }
 
 function agentLabel(key) {
@@ -118,17 +157,115 @@ function shortPath(path) {
   return tail.length + 2 <= 38 ? '…/' + tail : '…/' + parts[parts.length - 1];
 }
 
-async function syncAgent(key, button) {
+function startAgentPolling(token, signal) {
+  if (!state.agentTimer) {
+    state.agentTimer = setInterval(function () { refreshAgentsStatus(token, signal); }, 1500);
+  }
+}
+
+function ensureAgentPolling(agents, token, signal) {
+  const active = (agents || []).some(function (agent) {
+    return !!agent.active_job || agent.status === 'syncing';
+  });
+  if (active) {
+    startAgentPolling(token, signal);
+  } else if (state.agentTimer) {
+    clearInterval(state.agentTimer);
+    state.agentTimer = null;
+  }
+}
+
+function patchAgentsDom(agents) {
+  const root = document.querySelector('[data-agents-page]');
+  if (!root) return;
+  const summary = root.querySelector('[data-agent-summary]');
+  if (summary) {
+    const html = agentSummaryHtml(agents);
+    if (summary.innerHTML !== html) summary.innerHTML = html;
+  }
+  agents.forEach(function (agent) {
+    const card = root.querySelector('[data-agent-card="' + agent.key + '"]');
+    if (!card) return;
+    const syncing = agent.status === 'syncing' || !!agent.active_job;
+    card.classList.toggle('disabled', !agent.enabled);
+    card.classList.toggle('syncing', syncing);
+    const status = agentStatus(agent.status);
+    const line = card.querySelector('.agent-status-line');
+    if (line) {
+      const dot = line.querySelector('.status-dot');
+      if (dot) dot.className = 'status-dot ' + status.dot;
+      const label = line.querySelector('[data-agent-status]');
+      if (label) label.textContent = agentStatusText(agent);
+    }
+    const sessions = card.querySelector('[data-agent-count-sessions]');
+    if (sessions) sessions.textContent = compact(agent.session_count || 0);
+    const events = card.querySelector('[data-agent-count-events]');
+    if (events) events.textContent = compact(agent.event_count || 0);
+    const tools = card.querySelector('[data-agent-count-tools]');
+    if (tools) tools.textContent = compact(agent.tool_count || 0);
+    const progress = card.querySelector('[data-agent-progress]');
+    if (progress) {
+      if (agent.active_job) {
+        progress.hidden = false;
+        const html = agentProgressHtml(agent.active_job);
+        if (progress.innerHTML !== html) progress.innerHTML = html;
+      } else {
+        progress.hidden = true;
+        if (progress.innerHTML) progress.innerHTML = '';
+      }
+    }
+    const last = card.querySelector('[data-agent-last]');
+    if (last) last.textContent = agent.last_scan_at ? fmtDate(agent.last_scan_at) : '等待首次同步';
+    const button = card.querySelector('[data-agent-sync-btn]');
+    if (button) {
+      button.disabled = syncing;
+      const html = agentSyncButtonInner(syncing);
+      if (button.innerHTML !== html) button.innerHTML = html;
+    }
+  });
+}
+
+async function refreshAgentsStatus(token, signal) {
+  if (agentRefreshing) {
+    agentRefreshQueued = true;
+    return;
+  }
+  agentRefreshing = true;
+  try {
+    const data = await api.get('/api/agents', { silent: true });
+    if (!isCurrent(token)) {
+      if (state.agentTimer) { clearInterval(state.agentTimer); state.agentTimer = null; }
+      return;
+    }
+    const agents = data.items || [];
+    state.agents = agents;
+    patchAgentsDom(agents);
+    ensureAgentPolling(agents, token, signal);
+  } catch (error) {
+    // Keep last state; next tick retries.
+  } finally {
+    agentRefreshing = false;
+    if (agentRefreshQueued) {
+      agentRefreshQueued = false;
+      if (isCurrent(token)) refreshAgentsStatus(token, signal);
+    }
+  }
+}
+
+async function syncAgent(key, button, token, signal) {
   const original = button.innerHTML;
   button.disabled = true;
   button.innerHTML = '<span class="spinner tiny"></span><span>排队中</span>';
   try {
     const result = await api.post('/api/agents/' + encodeURIComponent(key) + '/sync', {});
     showToast(result.notice || '采集任务已排队', result.notice ? 'info' : 'success');
-    setTimeout(function () { navigate('agents', {}, true); }, 650);
+    startAgentPolling(token, signal);
+    await refreshAgentsStatus(token, signal);
   } catch (error) {
-    button.disabled = false;
-    button.innerHTML = original;
+    if (document.body.contains(button)) {
+      button.disabled = false;
+      button.innerHTML = original;
+    }
     showToast(error.message, 'error', '同步失败');
   }
 }

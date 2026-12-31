@@ -22,6 +22,7 @@ export const state = {
   jobTimer: null,
   taskTimer: null,
   hostTimer: null,
+  agentTimer: null,
   searchTimer: null
 };
 

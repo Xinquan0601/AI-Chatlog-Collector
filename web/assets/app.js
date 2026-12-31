@@ -45,7 +45,7 @@ let bootstrapped = false;
 // revision of the process that is actually running, so a page served from a
 // freshly updated checkout on top of an old process is caught at startup
 // instead of failing later with 404 / 501 responses.
-const API_REVISION = 1;
+const API_REVISION = 2;
 
 function parseRoute() {
   const raw = (location.hash || '#/overview').replace(/^#\/?/, '');
@@ -93,6 +93,7 @@ async function route() {
 function clearPageTimers() {
   if (state.taskTimer) { clearInterval(state.taskTimer); state.taskTimer = null; }
   if (state.hostTimer) { clearInterval(state.hostTimer); state.hostTimer = null; }
+  if (state.agentTimer) { clearInterval(state.agentTimer); state.agentTimer = null; }
 }
 
 function updateNavigation(routeInfo) {
@@ -545,10 +546,10 @@ function showVersionBanner(problems) {
   banner.innerHTML =
     '<div class="version-banner-copy">' +
     '<strong>前后端版本不一致，部分操作会失败</strong>' +
-    '<span>' + problems.map(esc).join(' ') + ' 请重启 AgentTrail 服务，再按 Ctrl+F5 强制刷新页面。</span>' +
+    '<span>' + problems.map(esc).join(' ') + ' 服务重启完成后再点「刷新页面」（或按 Ctrl+F5）；仅刷新页面无法替换仍在运行的旧 Python 进程。</span>' +
     '</div>' +
     '<div class="version-banner-actions">' +
-    '<button type="button" class="btn btn-secondary btn-sm" data-version-action="reload">重新加载</button>' +
+    '<button type="button" class="btn btn-secondary btn-sm" data-version-action="reload">刷新页面</button>' +
     '<button type="button" class="btn btn-ghost btn-sm" data-version-action="dismiss">关闭</button>' +
     '</div>';
 }

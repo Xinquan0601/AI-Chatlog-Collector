@@ -19,6 +19,7 @@ import importlib.util
 import inspect
 import io
 import json
+import math
 import os
 import secrets
 import shutil
@@ -33,6 +34,20 @@ from .utils import json_dumps, json_loads, shorten, utc_now
 
 DEFAULT_REMOTE_DB_PATH = "~/AI-Chatlog-Collector/data/agenttrail.db"
 PAGE_SIZE = 50
+
+
+def _page_progress(page_index: int, has_more: bool) -> int:
+    """Smooth estimate for cursor-paged remote pulls.
+
+    The cursor is ordered by ``updated_at`` (which is mutable), so an exact
+    total page count is unknown up front.  A soft exponential curve keeps the
+    progress bar moving for arbitrarily many pages instead of pinning at 95%
+    after nine pages.
+    """
+    if not has_more:
+        return 95
+    value = 10 + 85 * (1 - math.exp(-max(1, page_index) / 20.0))
+    return max(6, min(95, int(round(value))))
 
 
 class SshSyncError(RuntimeError):
@@ -1128,7 +1143,7 @@ def sync_remote_host(
                     stats["skipped_agents"] = len(skipped_agent_keys)
                     stats["skipped_agent_keys"] = sorted(skipped_agent_keys)
                     has_more = bool(page.get("has_more"))
-                    progress_value = min(95, 15 + page_index * 10) if has_more else 95
+                    progress_value = _page_progress(page_index, has_more)
                     last_progress = progress_value
                     message = (
                         f"已拉取 {stats['pages']} 页 · 新增 {stats['events_inserted']} 条事件 · "
