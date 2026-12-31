@@ -77,6 +77,14 @@ function hostSyncButtonInner(syncing) {
   return icon(syncing ? 'refresh' : 'zap') + '<span>' + (syncing ? '同步中' : '立即同步') + '</span>';
 }
 
+function hostProgressHtml(run, host) {
+  const raw = Number((run && run.progress) || 0);
+  const progress = Math.max(0, Math.min(100, Number.isFinite(raw) ? raw : 0));
+  const message = (run && run.message) || host.status_message || '';
+  return '<div class="task-progress"><div class="progress-line"><i data-host-progress-bar style="width:' + progress + '%"></i></div><span data-host-progress-pct>' + progress + '%</span></div>' +
+    '<div class="cell-sub" data-host-progress-msg title="' + attr(message) + '">' + esc(message) + '</div>';
+}
+
 function lastSyncText(host) {
   return host.last_success_at
     ? '上次同步 ' + relTime(host.last_success_at)
@@ -96,20 +104,119 @@ function hostSummaryHtml(hosts) {
     '<span class="summary-note">SSH 只读探测 · 按会话 updated_at + id 游标增量拉取</span>';
 }
 
+function runProgressHtml(run) {
+  const raw = Number(run.progress || 0);
+  const progress = Math.max(0, Math.min(100, Number.isFinite(raw) ? raw : 0));
+  return '<div class="task-progress"><div class="progress-line"><i data-run-progress-bar style="width:' + progress + '%"></i></div><span data-run-progress-pct>' + progress + '%</span></div>';
+}
+
+function runMetricsHtml(run) {
+  if (isBusyRun(run)) return runProgressHtml(run);
+  return '<span class="mono">' + num(run.sessions_synced) + ' 会话</span><div class="cell-sub">' +
+    num(run.events_inserted) + ' 新增 · ' + num(run.events_updated) + ' 更新</div>';
+}
+
+function runScanHtml(run) {
+  return '<div class="cell-main mono">' + num(run.events_seen) + '</div><div class="cell-sub">去重 ' + num(run.duplicates) + '</div>';
+}
+
+function runTriggerHtml(run) {
+  return '<span class="tag">' + esc(run.trigger || 'manual') + '</span>' +
+    (run.skipped_agents ? '<div class="cell-sub">跳过 ' + num(run.skipped_agents) + ' 个未知 Agent</div>' : '');
+}
+
+function runTimeHtml(run) {
+  return '<div class="cell-main">' + fmtDate(run.started_at || run.created_at) + '</div>' +
+    '<div class="cell-sub">' + fmtDuration(run.started_at, run.finished_at) + '</div>';
+}
+
+function runMessageHtml(run) {
+  return run.error
+    ? '<div class="task-error" title="' + attr(run.error) + '">' + esc(run.error) + '</div>'
+    : '<div class="task-msg" title="' + attr(run.message || '') + '">' + esc(run.message || '—') + '</div>';
+}
+
+function runsTableRowHtml(run) {
+  return '<tr data-run-row="' + attr(run.id) + '" data-run-busy="' + (isBusyRun(run) ? '1' : '0') + '">' +
+    '<td><span class="mono dim">#' + run.id + '</span></td>' +
+    '<td><div class="cell-main">' + esc(run.host_name || run.host_key) + '</div><div class="cell-sub mono">' + esc(run.host_key) + '</div></td>' +
+    '<td data-run-status>' + runStatusBadge(run.status) + '</td>' +
+    '<td data-run-metrics>' + runMetricsHtml(run) + '</td>' +
+    '<td data-run-scan>' + runScanHtml(run) + '</td>' +
+    '<td data-run-trigger>' + runTriggerHtml(run) + '</td>' +
+    '<td data-run-time>' + runTimeHtml(run) + '</td>' +
+    '<td data-run-message>' + runMessageHtml(run) + '</td></tr>';
+}
+
 function runsTableRowsHtml(runs) {
-  if (!runs.length) return '<tr><td colspan="8" class="table-empty">还没有远程同步记录</td></tr>';
-  return runs.map(function (run) {
-    const busy = isBusyRun(run);
-    const progress = '<div class="task-progress"><div class="progress-line"><i style="width:' + Number(run.progress || 0) + '%"></i></div><span>' + Number(run.progress || 0) + '%</span></div>';
-    return '<tr data-run-row="' + attr(run.id) + '"><td><span class="mono dim">#' + run.id + '</span></td>' +
-      '<td><div class="cell-main">' + esc(run.host_name || run.host_key) + '</div><div class="cell-sub mono">' + esc(run.host_key) + '</div></td>' +
-      '<td>' + runStatusBadge(run.status) + '</td>' +
-      '<td>' + (busy ? progress : '<span class="mono">' + num(run.sessions_synced) + ' 会话</span><div class="cell-sub">' + num(run.events_inserted) + ' 新增 · ' + num(run.events_updated) + ' 更新</div>') + '</td>' +
-      '<td><div class="cell-main mono">' + num(run.events_seen) + '</div><div class="cell-sub">去重 ' + num(run.duplicates) + '</div></td>' +
-      '<td><span class="tag">' + esc(run.trigger || 'manual') + '</span>' + (run.skipped_agents ? '<div class="cell-sub">跳过 ' + num(run.skipped_agents) + ' 个未知 Agent</div>' : '') + '</td>' +
-      '<td><div class="cell-main">' + fmtDate(run.started_at || run.created_at) + '</div><div class="cell-sub">' + fmtDuration(run.started_at, run.finished_at) + '</div></td>' +
-      '<td>' + (run.error ? '<div class="task-error" title="' + attr(run.error) + '">' + esc(run.error) + '</div>' : '<div class="task-msg" title="' + attr(run.message || '') + '">' + esc(run.message || '—') + '</div>') + '</td></tr>';
-  }).join('');
+  if (!runs.length) return '<tr data-run-empty><td colspan="8" class="table-empty">还没有远程同步记录</td></tr>';
+  return runs.map(runsTableRowHtml).join('');
+}
+
+function updateCellHtml(row, selector, html) {
+  const cell = row.querySelector(selector);
+  if (cell && cell.innerHTML !== html) cell.innerHTML = html;
+}
+
+function patchRunRow(row, run) {
+  const busy = isBusyRun(run);
+  const wasBusy = row.dataset.runBusy === '1';
+  const metrics = row.querySelector('[data-run-metrics]');
+  if (metrics) {
+    if (busy) {
+      if (!wasBusy || !metrics.querySelector('[data-run-progress-bar]')) {
+        metrics.innerHTML = runProgressHtml(run);
+      } else {
+        const raw = Number(run.progress || 0);
+        const progress = Math.max(0, Math.min(100, Number.isFinite(raw) ? raw : 0));
+        const width = progress + '%';
+        const bar = metrics.querySelector('[data-run-progress-bar]');
+        if (bar && bar.style.width !== width) bar.style.width = width;
+        const pct = metrics.querySelector('[data-run-progress-pct]');
+        if (pct && pct.textContent !== width) pct.textContent = width;
+      }
+    } else {
+      const html = runMetricsHtml(run);
+      if (metrics.innerHTML !== html) metrics.innerHTML = html;
+    }
+  }
+  row.dataset.runBusy = busy ? '1' : '0';
+  updateCellHtml(row, '[data-run-status]', runStatusBadge(run.status));
+  updateCellHtml(row, '[data-run-scan]', runScanHtml(run));
+  updateCellHtml(row, '[data-run-trigger]', runTriggerHtml(run));
+  updateCellHtml(row, '[data-run-time]', runTimeHtml(run));
+  updateCellHtml(row, '[data-run-message]', runMessageHtml(run));
+}
+
+function patchRunsTable(tbody, runs) {
+  if (!runs.length) {
+    if (!tbody.querySelector('[data-run-empty]')) {
+      tbody.innerHTML = runsTableRowsHtml([]);
+    }
+    return;
+  }
+  const empty = tbody.querySelector('[data-run-empty]');
+  if (empty) empty.remove();
+  const existing = {};
+  Array.from(tbody.querySelectorAll('[data-run-row]')).forEach(function (row) {
+    existing[row.dataset.runRow] = row;
+  });
+  const liveIds = {};
+  runs.forEach(function (run) { liveIds[String(run.id)] = true; });
+  Object.keys(existing).forEach(function (id) {
+    if (!liveIds[id]) existing[id].remove();
+  });
+  runs.forEach(function (run, index) {
+    let row = existing[String(run.id)];
+    if (!row) {
+      const holder = document.createElement('tbody');
+      holder.innerHTML = runsTableRowHtml(run);
+      row = holder.firstElementChild;
+    }
+    const target = tbody.children[index] || null;
+    if (target !== row) tbody.insertBefore(row, target);
+    patchRunRow(row, run);
+  });
 }
 
 export async function render(params, token, signal) {
@@ -168,8 +275,9 @@ function draw(hosts, runs, token, signal) {
       '<div class="agent-meta-cell"><b data-host-stat-events>' + compact(host.events_synced || 0) + '</b><span>已同步事件</span></div>' +
       '<div class="agent-meta-cell"><b>' + Number(host.interval_minutes || 30) + 'm</b><span>' + (host.auto_sync ? '自动同步' : '仅手动') + '</span></div>' +
       '</div>' +
-      '<p class="host-status-message" data-host-message' + (host.status_message ? ' title="' + attr(host.status_message) + '"' : '') + (host.status_message ? '' : ' hidden') + '>' + esc(host.status_message || '') + '</p>' +
-      '<div class="task-error" data-host-error' + (host.last_error ? ' title="' + attr(host.last_error) + '"' : '') + (host.last_error ? '' : ' hidden') + '>' + esc(host.last_error || '') + '</div>' +
+      '<p class="host-status-message" data-host-message' + (host.status_message ? ' title="' + attr(host.status_message) + '"' : '') + (host.status_message && !syncing ? '' : ' hidden') + '>' + esc(syncing ? '' : (host.status_message || '')) + '</p>' +
+      '<div class="task-error" data-host-error' + (host.last_error ? ' title="' + attr(host.last_error) + '"' : '') + (host.last_error && !syncing ? '' : ' hidden') + '>' + esc(syncing ? '' : (host.last_error || '')) + '</div>' +
+      '<div class="host-progress" data-host-progress' + (syncing ? '' : ' hidden') + '>' + (syncing ? hostProgressHtml(activeRun, host) : '') + '</div>' +
       '<div class="agent-card-foot host-card-foot">' +
       '<button class="btn btn-secondary btn-xs" data-host-sync="' + attr(host.host_key) + '" data-host-sync-btn' + (syncing ? ' disabled' : '') + '>' + hostSyncButtonInner(syncing) + '</button>' +
       '<button class="btn btn-ghost btn-xs" data-host-test="' + attr(host.host_key) + '">测试</button>' +
@@ -294,7 +402,8 @@ function patchHostsDom(hosts, runs) {
   hosts.forEach(function (host) {
     const card = root.querySelector('[data-host-card="' + host.host_key + '"]');
     if (!card) return;
-    const syncing = host.status === 'syncing' || !!activeByHost[host.host_key];
+    const activeRun = activeByHost[host.host_key];
+    const syncing = host.status === 'syncing' || !!activeRun;
     card.classList.toggle('disabled', !host.enabled);
     card.classList.toggle('syncing', syncing);
     card.style.setProperty('--agent-color', hostStatusColor(host.status));
@@ -312,16 +421,41 @@ function patchHostsDom(hosts, runs) {
     const message = card.querySelector('[data-host-message]');
     if (message) {
       const text = host.status_message || '';
-      message.textContent = text;
-      message.title = text;
-      message.hidden = !text;
+      if (message.textContent !== text) message.textContent = text;
+      if (message.title !== text) message.title = text;
+      message.hidden = syncing || !text;
     }
     const error = card.querySelector('[data-host-error]');
     if (error) {
       const text = host.last_error || '';
-      error.textContent = text;
-      error.title = text;
-      error.hidden = !text;
+      if (error.textContent !== text) error.textContent = text;
+      if (error.title !== text) error.title = text;
+      error.hidden = syncing || !text;
+    }
+    const progress = card.querySelector('[data-host-progress]');
+    if (progress) {
+      progress.hidden = !syncing;
+      if (syncing) {
+        if (!progress.querySelector('[data-host-progress-bar]')) {
+          progress.innerHTML = hostProgressHtml(activeRun, host);
+        } else {
+          const raw = Number((activeRun && activeRun.progress) || 0);
+          const value = Math.max(0, Math.min(100, Number.isFinite(raw) ? raw : 0));
+          const width = value + '%';
+          const bar = progress.querySelector('[data-host-progress-bar]');
+          if (bar && bar.style.width !== width) bar.style.width = width;
+          const pct = progress.querySelector('[data-host-progress-pct]');
+          if (pct && pct.textContent !== width) pct.textContent = width;
+          const msg = (activeRun && activeRun.message) || host.status_message || '';
+          const msgEl = progress.querySelector('[data-host-progress-msg]');
+          if (msgEl) {
+            if (msgEl.textContent !== msg) msgEl.textContent = msg;
+            if (msgEl.title !== msg) msgEl.title = msg;
+          }
+        }
+      } else if (progress.innerHTML) {
+        progress.innerHTML = '';
+      }
     }
     const button = card.querySelector('[data-host-sync-btn]');
     if (button) {
@@ -336,15 +470,12 @@ function patchHostsDom(hosts, runs) {
     if (summary.innerHTML !== html) summary.innerHTML = html;
   }
   const tbody = root.querySelector('[data-host-runs-body]');
-  if (tbody) {
-    const html = runsTableRowsHtml(runs);
-    if (tbody.innerHTML !== html) tbody.innerHTML = html;
-  }
+  if (tbody) patchRunsTable(tbody, runs);
 }
 
 function startHostPolling(token, signal) {
   if (!state.hostTimer) {
-    state.hostTimer = setInterval(function () { refreshHostStatus(token, signal); }, 2000);
+    state.hostTimer = setInterval(function () { refreshHostStatus(token, signal); }, 1000);
   }
 }
 

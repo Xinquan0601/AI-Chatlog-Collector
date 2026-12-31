@@ -497,6 +497,7 @@ class HTTPTests(unittest.TestCase):
             self.assertEqual(result["fingerprint"], "SHA256:http-test")
             self.assertEqual(result["sessions_count"], 1)
             self.assertEqual(result["events_count"], 2)
+            self.assertEqual(result["pending_sessions"], 1)
             self.assertEqual(result["agents"], ["codex"])
             self.assertEqual(Path(result["resolved_db_path"]), spoke_db.resolve())
 

@@ -192,6 +192,11 @@ class JobManager:
                     return int(active["id"]), "已有远程同步任务正在执行"
                 raise
             run_id = int(cursor.lastrowid)
+            conn.execute(
+                """UPDATE remote_hosts SET status = 'syncing', status_message = ?, last_error = NULL,
+                   updated_at = ? WHERE host_key = ?""",
+                ("已排队，等待工作线程…", now, host_key),
+            )
             conn.commit()
             log_system(
                 conn, "info", "jobs",
@@ -257,12 +262,12 @@ class JobManager:
             now = utc_now()
             conn.execute(
                 """UPDATE remote_sync_runs SET status = 'running', started_at = COALESCE(started_at, ?),
-                   progress = 2, message = '开始远程同步', updated_at = ? WHERE id = ?""",
+                   progress = 2, message = '准备远程同步…', updated_at = ? WHERE id = ?""",
                 (now, now, run_id),
             )
             conn.execute(
-                "UPDATE remote_hosts SET status = 'syncing', status_message = ?, updated_at = ? WHERE host_key = ?",
-                ("开始远程同步", now, run["host_key"]),
+                "UPDATE remote_hosts SET status = 'syncing', status_message = ?, last_error = NULL, updated_at = ? WHERE host_key = ?",
+                ("准备远程同步…", now, run["host_key"]),
             )
             conn.commit()
             host_key = run["host_key"]
@@ -270,11 +275,16 @@ class JobManager:
 
         def progress(value: int, message: str) -> None:
             value = max(0, min(100, int(value)))
+            text = shorten(message, 500)
             with connection(self.db_path) as conn:
                 now = utc_now()
                 conn.execute(
                     "UPDATE remote_sync_runs SET progress = ?, message = ?, updated_at = ? WHERE id = ?",
-                    (value, shorten(message, 500), now, run_id),
+                    (value, text, now, run_id),
+                )
+                conn.execute(
+                    "UPDATE remote_hosts SET status_message = ?, updated_at = ? WHERE host_key = ?",
+                    (text, now, host_key),
                 )
                 conn.commit()
 
@@ -301,10 +311,8 @@ class JobManager:
                         conn.commit()
                         return
                     status = "partial" if data.get("errors") else "success"
-                    message = (
-                        f"同步完成 · 新增 {data.get('events_inserted', 0)} 条事件 · "
-                        f"去重 {data.get('duplicates', 0)} 条"
-                    )
+                    from .ssh_sync import completion_message
+                    message = completion_message(data)
                     conn.execute(
                         """UPDATE remote_sync_runs SET status = ?, progress = 100, message = ?,
                            sessions_seen = ?, sessions_synced = ?, events_seen = ?,

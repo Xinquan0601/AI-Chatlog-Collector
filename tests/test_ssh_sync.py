@@ -180,10 +180,21 @@ class ProbeAndFingerprintTests(SshSyncTestCase):
         self.assertEqual(result["fingerprint"], "SHA256:local-test")
         self.assertEqual(result["sessions_count"], 1)
         self.assertEqual(result["events_count"], 1)
+        self.assertEqual(result["pending_sessions"], 1)
         self.assertEqual(result["agents"], ["codex"])
         self.assertEqual(Path(result["resolved_db_path"]), self.spoke_db.resolve())
         self.assertGreater(result["size_bytes"], 0)
         self.assertTrue(result["python_version"])
+
+        transport = local_factory(self.spoke_db)(host)
+        with transport:
+            output = transport.run_python(ssh_sync.REMOTE_PROBE_SCRIPT, {
+                "db_path": str(self.spoke_db),
+                "after_updated_at": "2999-01-01T00:00:00Z",
+                "after_session_id": 0,
+            })
+        future = ssh_sync._decode_remote_output(output)
+        self.assertEqual(future["pending_sessions"], 0)
 
     def test_tofu_and_fingerprint_mismatch(self):
         self.import_spoke(
@@ -219,8 +230,11 @@ class ProbeAndFingerprintTests(SshSyncTestCase):
         with connection(self.hub_db) as conn:
             host = get_remote_host_row(conn, "spoke")
             self.assertEqual(host["status"], "error")
+            self.assertEqual(host["status_message"], "连接远程主机失败")
             runs = list_sync_runs(conn, "spoke")
             self.assertEqual(runs[0]["status"], "failed")
+            self.assertEqual(runs[0]["message"], "连接远程主机失败")
+            self.assertIn("连接远程主机失败", runs[0]["error"])
             self.assertIn("指纹", runs[0]["error"])
         with self.assertRaises(SshSyncError):
             validate_fingerprint("SHA256:a", "SHA256:b")
@@ -347,6 +361,12 @@ class RemoteSyncTests(SshSyncTestCase):
         self.assertEqual(stats["errors"], [])
         self.assertTrue(progress_calls)
         self.assertEqual(progress_calls[-1][0], 100)
+        self.assertIn("正在探测远端档案库", progress_calls[0][1])
+        self.assertIn("本次待拉取 58 个会话", progress_calls[1][1])
+        self.assertEqual(progress_calls[-1][1], "同步完成 · 新增 58 会话 / 58 事件 · 更新 0 事件")
+        page_values = [value for value, _ in progress_calls if 12 < value < 100]
+        self.assertTrue(page_values)
+        self.assertEqual(page_values, sorted(page_values))
 
         with connection(self.hub_db) as conn:
             total = conn.execute("SELECT COUNT(*) FROM sessions WHERE host_key = 'spoke'").fetchone()[0]
@@ -375,17 +395,29 @@ class RemoteSyncTests(SshSyncTestCase):
         # Idempotent re-sync: nothing new, cursor unchanged.
         with connection(self.hub_db) as conn:
             cursor_before = get_remote_host_row(conn, "spoke")["cursor_json"]
+        second_calls: list[tuple[int, str]] = []
         second = sync_remote_host(
             "spoke", db_path=self.hub_db, transport_factory=local_factory(self.spoke_db),
+            progress=lambda value, message: second_calls.append((value, message)),
         )
         self.assertEqual(second["pages"], 0)
         self.assertEqual(second["sessions_seen"], 0)
         self.assertEqual(second["events_inserted"], 0)
         self.assertEqual(second["events_updated"], 0)
         self.assertEqual(second["duplicates"], 0)
+        self.assertEqual(second_calls[-1], (100, "已是最新 · 连接正常，无新增会话"))
+        self.assertTrue(any("无待拉取会话" in message for _, message in second_calls))
         with connection(self.hub_db) as conn:
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM events").fetchone()[0], 58)
-            self.assertEqual(get_remote_host_row(conn, "spoke")["cursor_json"], cursor_before)
+            host_after = get_remote_host_row(conn, "spoke")
+            self.assertEqual(host_after["cursor_json"], cursor_before)
+            self.assertEqual(host_after["status"], "ok")
+            self.assertEqual(host_after["status_message"], "已是最新 · 连接正常，无新增会话")
+            self.assertEqual(host_after["last_error"], None)
+            latest_run = list_sync_runs(conn, "spoke", limit=1)[0]
+            self.assertEqual(latest_run["status"], "success")
+            self.assertEqual(latest_run["progress"], 100)
+            self.assertEqual(latest_run["message"], "已是最新 · 连接正常，无新增会话")
 
     def test_multi_page_progress_moves_beyond_nine_pages(self):
         sessions = []
@@ -415,7 +447,9 @@ class RemoteSyncTests(SshSyncTestCase):
         self.assertEqual(stats["pages"], 12)
         values = [value for value, _ in progress_calls]
         self.assertEqual(values[-1], 100)
-        page_values = [value for value in values if 5 < value < 95]
+        self.assertIn(19, values)
+        self.assertIn(96, values)
+        page_values = [value for value in values if 12 < value < 100]
         self.assertGreaterEqual(len(set(page_values)), 8)
         self.assertGreater(page_values[-1], page_values[0])
 
@@ -591,6 +625,10 @@ class JobManagerHostTests(SshSyncTestCase):
             self.assertIsNotNone(active)
             self.assertEqual(active["id"], run_id)
             self.assertEqual(active["status"], "queued")
+            with connection(self.hub_db) as conn:
+                queued_host = get_remote_host_row(conn, "spoke")
+                self.assertEqual(queued_host["status"], "syncing")
+                self.assertIn("等待", queued_host["status_message"])
             duplicate_id, duplicate_notice = manager.enqueue_host("spoke", "manual", "tester")
             self.assertEqual(duplicate_id, run_id)
             self.assertIn("正在执行", duplicate_notice)
@@ -617,6 +655,7 @@ class JobManagerHostTests(SshSyncTestCase):
                 self.assertIsNotNone(row["finished_at"])
                 host = get_remote_host_row(conn, "spoke")
                 self.assertEqual(host["status"], "ok")
+                self.assertEqual(host["status_message"], "同步完成 · 新增 1 会话 / 2 事件 · 更新 0 事件")
                 self.assertIsNotNone(host["last_success_at"])
             self.assertIsNone(manager.active_host_run("spoke"))
             retry_id, retry_notice = manager.retry_host_run(run_id)
@@ -689,6 +728,11 @@ class PageProgressTests(unittest.TestCase):
         self.assertTrue(all(6 <= value <= 95 for value in values))
         self.assertEqual(ssh_sync._page_progress(1, False), 95)
         self.assertEqual(ssh_sync._page_progress(100, False), 95)
+
+    def test_pending_based_progress_uses_measured_total(self):
+        values = [ssh_sync._sync_progress(processed, 100, True) for processed in (1, 25, 50, 100)]
+        self.assertEqual(values, [13, 33, 54, 96])
+        self.assertEqual(ssh_sync._sync_progress(120, 100, True), 96)
 
 
 if __name__ == "__main__":

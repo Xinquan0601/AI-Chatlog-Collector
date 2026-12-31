@@ -37,17 +37,43 @@ PAGE_SIZE = 50
 
 
 def _page_progress(page_index: int, has_more: bool) -> int:
-    """Smooth estimate for cursor-paged remote pulls.
-
-    The cursor is ordered by ``updated_at`` (which is mutable), so an exact
-    total page count is unknown up front.  A soft exponential curve keeps the
-    progress bar moving for arbitrarily many pages instead of pinning at 95%
-    after nine pages.
-    """
+    """Fallback estimate when the remote pending-session probe is unavailable."""
     if not has_more:
         return 95
     value = 10 + 85 * (1 - math.exp(-max(1, page_index) / 20.0))
     return max(6, min(95, int(round(value))))
+
+
+def _sync_progress(processed: int, pending_total: int, has_more: bool, page_index: int = 1) -> int:
+    """Progress based on the pending session count measured during probing.
+
+    12-96% is reserved for page pulls so 100% always means the local commit
+    and cursor update succeeded.
+    """
+    processed = max(0, int(processed))
+    pending_total = max(0, int(pending_total))
+    if pending_total > 0:
+        denominator = max(pending_total, processed)
+        value = 12 + 84 * (processed / denominator)
+        return max(12, min(96, int(round(value))))
+    return _page_progress(page_index, has_more)
+
+
+def completion_message(stats: dict[str, Any]) -> str:
+    pages = int(stats.get("pages") or 0)
+    sessions_synced = int(stats.get("sessions_synced") or 0)
+    events_inserted = int(stats.get("events_inserted") or 0)
+    events_updated = int(stats.get("events_updated") or 0)
+    if pages <= 0 and not (sessions_synced or events_inserted or events_updated):
+        return "已是最新 · 连接正常，无新增会话"
+    message = (
+        f"同步完成 · 新增 {sessions_synced} 会话 / "
+        f"{events_inserted} 事件 · 更新 {events_updated} 事件"
+    )
+    skipped = int(stats.get("skipped_agents") or 0)
+    if skipped:
+        message += f" · 跳过 {skipped} 个未知 Agent"
+    return message
 
 
 class SshSyncError(RuntimeError):
@@ -660,6 +686,7 @@ DEFAULT_TRANSPORT_FACTORY: Callable[..., SshTransport] = create_transport
 
 REMOTE_PROBE_SCRIPT = r'''
 import base64, gzip, json, platform, sqlite3, sys
+from datetime import datetime, timezone
 from pathlib import Path
 
 def encode(obj):
@@ -671,6 +698,18 @@ def sqlite_uri(path):
     for char, enc in (("%", "%25"), ("#", "%23"), ("?", "%3f")):
         text = text.replace(char, enc)
     return "file:" + text + "?mode=ro"
+
+def normalize_ts(value):
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    except ValueError:
+        return text
 
 def candidate_paths(requested, search_defaults):
     paths = []
@@ -697,6 +736,11 @@ def main():
     req = json.loads(sys.stdin.read() or "{}")
     requested = str(req.get("db_path") or "").strip()
     search_defaults = bool(req.get("search_defaults", True))
+    after_updated_at = normalize_ts(req.get("after_updated_at"))
+    try:
+        after_session_id = int(req.get("after_session_id") or 0)
+    except (TypeError, ValueError):
+        after_session_id = 0
     checked = candidate_paths(requested, search_defaults)
     target = next((p for p in checked if p.is_file()), None)
     if target is None:
@@ -706,11 +750,17 @@ def main():
     conn = sqlite3.connect(sqlite_uri(resolved), uri=True, timeout=10)
     try:
         conn.row_factory = sqlite3.Row
+        conn.create_function("norm_ts", 1, normalize_ts)
         tables = {row["name"] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         if not {"sessions", "events"} <= tables:
             raise RuntimeError("远程数据库不是 AgentTrail 档案库（缺少 sessions / events 表）")
         sessions_count = int(conn.execute("SELECT COUNT(*) FROM sessions").fetchone()[0])
         events_count = int(conn.execute("SELECT COUNT(*) FROM events").fetchone()[0])
+        pending_sessions = int(conn.execute(
+            """SELECT COUNT(*) FROM sessions
+               WHERE (norm_ts(COALESCE(updated_at, created_at, '')), id) > (?, ?)""",
+            (after_updated_at, after_session_id),
+        ).fetchone()[0])
         agents = [row[0] for row in conn.execute("SELECT DISTINCT agent_key FROM sessions ORDER BY agent_key")]
     finally:
         conn.close()
@@ -720,6 +770,7 @@ def main():
         "size_bytes": int(resolved.stat().st_size),
         "sessions_count": sessions_count,
         "events_count": events_count,
+        "pending_sessions": pending_sessions,
         "agents": agents,
     }
     sys.stdout.write(encode(result))
@@ -1016,7 +1067,7 @@ def sync_remote_host(
             (now, now, run_id),
         )
         conn.execute(
-            "UPDATE remote_hosts SET status = 'syncing', status_message = ?, updated_at = ? WHERE host_key = ?",
+            "UPDATE remote_hosts SET status = 'syncing', status_message = ?, last_error = NULL, updated_at = ? WHERE host_key = ?",
             ("正在连接远程主机…", now, host_key),
         )
         conn.commit()
@@ -1043,8 +1094,33 @@ def sync_remote_host(
             "finished_at": None,
         }
         last_progress = 5
+        stage = "解析 SSH 凭据"
+        pending_total = 0
+
+        def report_stage(value: int, message: str) -> None:
+            nonlocal last_progress
+            value = max(0, min(100, int(value)))
+            last_progress = value
+            stamp = utc_now()
+            text = shorten(message, 500)
+            conn.execute(
+                "UPDATE remote_sync_runs SET progress = ?, message = ?, updated_at = ? WHERE id = ?",
+                (value, text, stamp, run_id),
+            )
+            conn.execute(
+                "UPDATE remote_hosts SET status_message = ?, updated_at = ? WHERE host_key = ?",
+                (text, stamp, host_key),
+            )
+            conn.commit()
+            if progress:
+                try:
+                    progress(value, message)
+                except Exception:
+                    pass
+
         try:
             secret = _resolve_secret(host, db_path)
+            stage = "连接远程主机"
             transport = _make_transport(
                 host, secret, db_path=db_path,
                 trust_fingerprint=False, transport_factory=transport_factory,
@@ -1060,17 +1136,62 @@ def sync_remote_host(
                         (fingerprint, utc_now(), host_key),
                     )
                     conn.commit()
+                stage = "探测远端档案库"
+                report_stage(10, "SSH 连接成功 · 正在探测远端档案库…")
+                probe_payload = {
+                    "db_path": str(host.get("remote_db_path") or DEFAULT_REMOTE_DB_PATH),
+                    "search_defaults": True,
+                    "after_updated_at": cursor_updated_at,
+                    "after_session_id": cursor_session_id,
+                }
+                probe = _decode_remote_output(
+                    transport.run_python(REMOTE_PROBE_SCRIPT, probe_payload)
+                )
+                try:
+                    pending_total = max(0, int(probe.get("pending_sessions"))) if "pending_sessions" in probe else -1
+                except (TypeError, ValueError):
+                    pending_total = -1
+                try:
+                    remote_sessions_total = max(0, int(probe.get("sessions_count") or 0))
+                except (TypeError, ValueError):
+                    remote_sessions_total = 0
+                remote_db_path = str(
+                    probe.get("resolved_db_path")
+                    or host.get("remote_db_path")
+                    or DEFAULT_REMOTE_DB_PATH
+                )
+                if pending_total >= 0:
+                    stats["pending_sessions"] = pending_total
+                if pending_total > 0:
+                    report_stage(
+                        12,
+                        f"已连接 · 远端共 {remote_sessions_total} 会话，"
+                        f"本次待拉取 {pending_total} 个会话",
+                    )
+                elif pending_total == 0:
+                    report_stage(
+                        12,
+                        f"已连接 · 远端共 {remote_sessions_total} 会话，无待拉取会话",
+                    )
+                else:
+                    report_stage(
+                        12,
+                        f"已连接 · 远端共 {remote_sessions_total} 会话，开始增量拉取",
+                    )
+                stage = "拉取远端数据"
                 page_index = 0
-                while True:
+                while pending_total != 0:
                     page_index += 1
+                    stage = "拉取远端数据"
                     payload = {
-                        "db_path": str(host.get("remote_db_path") or DEFAULT_REMOTE_DB_PATH),
+                        "db_path": remote_db_path,
                         "after_updated_at": cursor_updated_at,
                         "after_session_id": cursor_session_id,
                         "limit": PAGE_SIZE,
                     }
                     output = transport.run_python(REMOTE_PULL_SCRIPT, payload)
                     page = _decode_remote_output(output)
+                    stage = "写入本地档案库"
                     sessions = page.get("sessions") or []
                     events = page.get("events") or []
                     if not sessions:
@@ -1143,11 +1264,15 @@ def sync_remote_host(
                     stats["skipped_agents"] = len(skipped_agent_keys)
                     stats["skipped_agent_keys"] = sorted(skipped_agent_keys)
                     has_more = bool(page.get("has_more"))
-                    progress_value = _page_progress(page_index, has_more)
+                    processed = stats["sessions_seen"]
+                    denominator = max(pending_total, processed, 1)
+                    progress_value = _sync_progress(
+                        processed, max(0, pending_total), has_more, page_index,
+                    )
                     last_progress = progress_value
                     message = (
-                        f"已拉取 {stats['pages']} 页 · 新增 {stats['events_inserted']} 条事件 · "
-                        f"更新 {stats['events_updated']} 条"
+                        f"已拉取 {stats['pages']} 页 · 已读 {processed} / {denominator} 会话 · "
+                        f"新增 {stats['events_inserted']} 事件 · 更新 {stats['events_updated']} 事件"
                     )
                     now_page = utc_now()
                     # Commit the imported page together with the cursor and counters so
@@ -1182,16 +1307,15 @@ def sync_remote_host(
                             progress(progress_value, message)
                         except Exception:
                             pass
+                    if pending_total > 0 and stats["sessions_seen"] >= pending_total:
+                        break
                     if not has_more or len(sessions) < PAGE_SIZE:
                         break
 
             stats["finished_at"] = utc_now()
             stats["skipped_agents"] = len(skipped_agent_keys)
             stats["skipped_agent_keys"] = sorted(skipped_agent_keys)
-            message = (
-                f"同步完成 · {stats['pages']} 页 · 新增 {stats['events_inserted']} 条事件 · "
-                f"更新 {stats['events_updated']} 条 · 去重 {stats['duplicates']} 条"
-            )
+            message = completion_message(stats)
             now_done = utc_now()
             conn.execute(
                 """UPDATE remote_sync_runs SET status = 'success', progress = 100, message = ?,
@@ -1231,7 +1355,9 @@ def sync_remote_host(
                     pass
             return stats
         except Exception as exc:
-            error_text = str(exc) if isinstance(exc, SshSyncError) else f"{type(exc).__name__}: {exc}"
+            raw_error = str(exc) if isinstance(exc, SshSyncError) else f"{type(exc).__name__}: {exc}"
+            error_text = f"{stage}失败：{raw_error}"
+            stage_message = f"{stage}失败"
             stats["finished_at"] = utc_now()
             stats["errors"] = [error_text]
             stats["skipped_agents"] = len(skipped_agent_keys)
@@ -1244,11 +1370,11 @@ def sync_remote_host(
             try:
                 conn.execute(
                     """UPDATE remote_sync_runs SET status = 'failed', progress = ?,
-                       message = '同步失败', sessions_seen = ?, sessions_synced = ?, events_seen = ?,
+                       message = ?, sessions_seen = ?, sessions_synced = ?, events_seen = ?,
                        events_inserted = ?, events_updated = ?, duplicates = ?, skipped_agents = ?,
                        error = ?, stats_json = ?, finished_at = ?, updated_at = ? WHERE id = ?""",
                     (
-                        last_progress, stats["sessions_seen"], stats["sessions_synced"],
+                        last_progress, stage_message, stats["sessions_seen"], stats["sessions_synced"],
                         stats["events_seen"], stats["events_inserted"], stats["events_updated"],
                         stats["duplicates"], stats["skipped_agents"], shorten(error_text, 3000),
                         json_dumps(stats), now_fail, now_fail, run_id,
@@ -1257,12 +1383,12 @@ def sync_remote_host(
                 conn.execute(
                     """UPDATE remote_hosts SET status = 'error', status_message = ?,
                        last_error = ?, last_error_at = ?, updated_at = ? WHERE host_key = ?""",
-                    (shorten(error_text, 500), shorten(error_text, 3000), now_fail, now_fail, host_key),
+                    (stage_message, shorten(error_text, 3000), now_fail, now_fail, host_key),
                 )
                 log_system(
                     conn, "error", "ssh_sync",
                     f"{host.get('name') or host_key} 远程同步失败",
-                    {"host_key": host_key, "run_id": run_id, "error": error_text[:1000]},
+                    {"host_key": host_key, "run_id": run_id, "stage": stage, "error": error_text[:1000]},
                 )
                 conn.commit()
             except Exception:
